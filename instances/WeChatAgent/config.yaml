@@ -3,7 +3,7 @@ self_name: 晓晓
 agents_file: AGENTS.md
 prompts_file: prompts.yaml
 system_file: ""
-speech_check: true
+speech_check: false
 dashboard_host: "0.0.0.0"
 dashboard_port: 18088
 aliases:
@@ -19,12 +19,12 @@ location:
 
 llm:
   provider: openai_compat
-  base_url: https://qianfan.baidubce.com/v2/tokenplan/personal
-  model: deepseek-v4.1-flash-1214
-  vision_model: deepseek-v4.1-flash-1214
-  compiler_model: deepseek-v4.1-flash-1214
-  fallback_model: glm-5.4
-  secrets_file: data/llm_secrets.json
+  codex_config: ~/.codex/config.toml
+  model: gpt-6.3-astra
+  vision_model: gpt-6.3-astra
+  compiler_model: gpt-6.3-astra
+  fallback_model: gpt-6.2-sol
+  reasoning_effort: low
   timeout_sec: 55
 
 channel:
@@ -35,8 +35,12 @@ channel:
 
 providers:
   voice:
-    type: local_http
-    url: http://127.0.0.1:18081
+    type: fish_audio
+    api_url: https://api.fish.audio/v1/tts
+    model: s3-pro
+    reference_id: "6cb784e75a3949ae9b8f2d8a72bcbf60"
+    secrets_file: data/fish_secrets.json
+    asr_url: http://127.0.0.1:18081
   image:
     type: zimage_local
     url: http://127.0.0.1:18082
@@ -59,6 +63,10 @@ actions:
   - add_friend
   - send_meme
   - web_search
+  - use_browser
+  - moltbook
+  - my_workspace
+  - vm_shell
   - check_wallet
   - check_life_info
 

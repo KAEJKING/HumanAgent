@@ -79,7 +79,7 @@ class BrowseMomentsAction:
 class PostMomentAction:
     name = "post_moment"
     description = (
-        "发一条真实有活人感的朋友圈：可纯文字发心情/感悟/吐槽，也可配 1~3 张图（纯风景/街景光影、美食/饮品、猫咪汤圆、生活小物件，或偶尔配不同角度与表情的自拍/抓拍，别每条都发自拍）。"
+        "发一条真实有活人感的朋友圈：可配 1~3 张图（第一视角自拍/第三视角生活抓拍/穿搭/人猫合照、纯风景/街景光影、美食/饮品、猫咪汤圆等，也可直接用 reuse_recent_photos 晒今天相册里拍得好看的原图），也可发纯文字心情/感悟/吐槽。"
     )
     input_schema = {
         "type": "object",
@@ -96,11 +96,16 @@ class PostMomentAction:
             "photo_scenes": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "可选：新拍 1~3 张配图描述（支持纯风景/街角光影/窗外雨雪、美食饮品、猫咪汤圆、生活细节，或偶尔配自然动作与表情的人物生活照；发纯文字心情时直接留空）",
+                "description": (
+                    "可选：新拍 1~3 张配图的简洁**英文**画面描述（发纯文字心情留空）。"
+                    "① **凡是你本人出镜的自拍/抓拍/穿搭/人猫合照，必须直接以 `xiaoxiao_girl, a 26-year-old Chinese woman, ` 开头**（生图器靠这个精确触发词锁你的人脸，绝不靠猜！）；纯风景/美食/单拍猫（写 `a chubby orange-and-white tabby cat`）绝不写 `xiaoxiao_girl`。"
+                    "② **构图与表情自然对称**：优先胸上/半身/3/4侧颜生活抓拍（`chest-up candid portrait`、`medium waist-up shot`，少拍极端正脸怼脸大头照）；每张人像只写一个干净自然的单一神态（如 `calm off-camera gaze`、`relaxed 3/4 side profile`、`soft natural smile`、`bright candid laugh`、`gentle downward gaze looking at cat`、`cool neutral expression`），绝不写眨眼/斜眼/复杂矛盾表情防大小眼。"
+                    "③ **防穿帮**：程序员看代码/接口文档全在电脑里，绝不画纸质文档或乱码文字。"
+                ),
             },
             "photo_scene": {
                 "type": "string",
-                "description": "可选：单张配图描述（纯文字心情或已填 photo_scenes 时留空）",
+                "description": "可选：单张配图简洁英文描述（规则同 photo_scenes；纯文字或已填 photo_scenes 时留空）",
             },
         },
         "required": ["content"],

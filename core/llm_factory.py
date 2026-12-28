@@ -82,27 +82,34 @@ class LLMRuntime:
     def compiler_model(self) -> OpenAIChatCompletionsModel:
         return OpenAIChatCompletionsModel(model=self.compiler_model_name, openai_client=self.client)
 
-    async def vision_inspect(self, data_url: str, prompt: str, *, max_tokens: int = 800) -> str:
-        """Direct multimodal vision call for inbound image reading & outbound photo quality check."""
+    async def vision_inspect(self, data_url: str, prompt: str, *, max_tokens: int = 1200) -> str:
+        """Direct multimodal vision call for inbound image reading & outbound photo quality check (with fallback)."""
         if not data_url:
             return ""
         url = data_url if data_url.startswith("data:") else f"data:image/jpeg;base64,{data_url}"
-        try:
-            resp = await self.client.chat.completions.create(
-                model=self.vision_model_name,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": url}},
-                        ],
-                    }
-                ],
-                temperature=0.15,
-                max_tokens=max_tokens,
-            )
-            return str((resp.choices[0].message.content or "") if resp.choices else "").strip()
-        except Exception as e:
-            logger.warning("vision_inspect failed: %r", e)
-            return ""
+        models_to_try: list[str] = [self.vision_model_name]
+        if self.fallback_model_name and self.fallback_model_name not in models_to_try:
+            models_to_try.append(self.fallback_model_name)
+        for idx, m_name in enumerate(models_to_try):
+            try:
+                resp = await self.client.chat.completions.create(
+                    model=m_name,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": prompt},
+                                {"type": "image_url", "image_url": {"url": url}},
+                            ],
+                        }
+                    ],
+                    temperature=0.15,
+                    max_tokens=max(max_tokens, 1200),
+                )
+                out = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
+                if out:
+                    return out
+                logger.warning("vision_inspect returned empty content (model=%s, attempt=%d)", m_name, idx + 1)
+            except Exception as e:
+                logger.warning("vision_inspect failed (model=%s): %r", m_name, e)
+        return ""

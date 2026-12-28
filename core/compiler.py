@@ -14,12 +14,37 @@ from pathlib import Path
 from typing import Any
 
 from agents import Agent, FunctionTool, ModelSettings, Runner
+from pydantic import BaseModel, Field
 
 from .llm_factory import LLMRuntime
 from .memory import MemorySystem, now_dt, today_str
 from .prompts import CORE_PROMPTS_PATH, PromptStore
 
 logger = logging.getLogger("human_agent.compiler")
+
+
+class _FactEntry(BaseModel):
+    key: str = Field(description="事实键名（如 性别/姓氏/职业方向/习惯/重要约定）")
+    value: str = Field(description="具体客观事实内容（禁止填未知/未确认）")
+
+
+class PersonFactPatch(BaseModel):
+    locked_facts: list[_FactEntry] = Field(
+        default_factory=list,
+        description="仅核心不可变身份事实（键名限定：性别、姓氏、姓名、生日、老家），无新增则空列表",
+    )
+    known_facts: list[_FactEntry] = Field(
+        default_factory=list,
+        description="精简核心状态名片（总上限15条；优先复用覆盖已有键名，不记临时过程）",
+    )
+    explicit_corrections: list[str] = Field(
+        default_factory=list,
+        description="仅当对方亲口明确更正之前说过的核心身份时填入对应键名，否则空列表",
+    )
+    evict_keys: list[str] = Field(
+        default_factory=list,
+        description="可选：当某个旧的 known_facts 键名已过期/被新状态替代时填入以清理（保持总量≤15条）",
+    )
 
 
 class WikiCompiler:
@@ -35,6 +60,7 @@ class WikiCompiler:
         self.prompts = prompts or PromptStore(CORE_PROMPTS_PATH)
         self.agents_path = Path(agents_path) if agents_path else (self.mem.root.parent.parent / "AGENTS.md")
         self._lock = asyncio.Lock()
+        self._eval_episode_counts: dict[str, int] = {}
 
     def _build_file_tools(self) -> list[FunctionTool]:
         async def _list(ctx: Any, args_json: str) -> str:
@@ -212,36 +238,106 @@ class WikiCompiler:
         logger.info("[ObjSummary] %s [%s %s] (%d msgs) -> %s", scope_lbl, date_str, time_range, len(batch), summary[:90])
         return rec
 
+    async def extract_and_merge_person_facts(
+        self,
+        chat_id: str,
+        *,
+        person_name: str,
+        episode_summary: str,
+        date_str: str = "",
+    ) -> bool:
+        """Incrementally extracts concrete new facts from one episode and merges into `<name>.facts.json`."""
+        if not episode_summary or not person_name:
+            return False
+        cur_facts = self.mem.load_person_facts(person_name, chat_id)
+        cur_md = self.mem.render_person_facts_md(cur_facts) or "（暂无已锁定事实）"
+        prompt = self.prompts.render(
+            "compiler.extract_person_facts",
+            person_name=person_name,
+            current_facts=cur_md,
+            episode_summary=episode_summary,
+        )
+        if not prompt:
+            return False
+        try:
+            ag = Agent(
+                name="FactExtractor",
+                instructions="你是严谨的客观事实抽取器，只从对话摘要里抽取对方亲口交代的新硬事实，严禁编造或降级已有事实。",
+                model=self.llm.compiler_model(),
+                model_settings=ModelSettings(temperature=0.1, max_tokens=800, extra_body=self.llm.extra_body("low")),
+                output_type=PersonFactPatch,
+            )
+            res = await asyncio.wait_for(Runner.run(ag, prompt, max_turns=2), timeout=35.0)
+            patch = res.final_output
+            if not isinstance(patch, PersonFactPatch):
+                return False
+            locked_upd = {it.key: it.value for it in (patch.locked_facts or []) if it.key and it.value}
+            known_upd = {it.key: it.value for it in (patch.known_facts or []) if it.key and it.value}
+            evict_list = [str(k).strip() for k in (patch.evict_keys or []) if str(k).strip()]
+            if not locked_upd and not known_upd and not evict_list:
+                return False
+            merged, changed = self.mem.merge_person_facts(
+                person_name,
+                chat_id,
+                locked_updates=locked_upd,
+                known_updates=known_upd,
+                explicit_corrections=patch.explicit_corrections,
+                evict_keys=evict_list,
+                max_known=15,
+                date_str=date_str or today_str(),
+            )
+            if changed:
+                # Immediately re-stitch the immutable top section of `<name>.md` without touching subjective sections
+                card_path = self.mem.resolve_person_wiki_path(person_name, chat_id)
+                if card_path.exists():
+                    old_card = card_path.read_text(encoding="utf-8", errors="replace").strip()
+                    stitched = self.mem.stitch_person_card(
+                        person_name,
+                        self.mem.render_person_facts_md(merged),
+                        old_card,
+                        old_card=old_card,
+                    )
+                    card_path.write_text(stitched, encoding="utf-8")
+                logger.info("[FactMerge] %s facts updated (+locked=%s, +known=%s)", person_name, list(locked_upd), list(known_upd))
+            return changed
+        except Exception as e:
+            logger.debug("[FactMerge] skipped for %s: %r", person_name, e)
+            return False
+
     async def evaluate_person_card(self, chat_id: str, *, person_name: str) -> str:
-        """Stage 2: Re-evaluates the agent's person card (permanent fact sheet + subjective evaluation) from ALL objective summaries."""
-        obj_text = self.mem.format_chat_summaries(chat_id, limit=200, max_chars=5600)
+        """Stage 2: Re-evaluates ONLY the subjective layers; code deterministically stitches immutable `facts.json` on top."""
+        obj_text = self.mem.format_chat_summaries(chat_id, limit=200)
         if not obj_text:
             return ""
         card_path = self.mem.resolve_person_wiki_path(person_name, chat_id)
         old_card = card_path.read_text(encoding="utf-8", errors="replace").strip() if card_path.exists() else "（初次建档，暂无旧卡）"
+        facts = self.mem.load_person_facts(person_name, chat_id)
+        facts_md = self.mem.render_person_facts_md(facts)
         prompt = self.prompts.render(
             "compiler.evaluate_person_card",
             person_name=person_name,
             persona_context=self._read_persona_context(),
+            locked_facts_md=facts_md or "（暂无已锁定事实）",
             objective_summaries=obj_text,
-            old_card=old_card[:1400],
+            old_card=old_card,
         )
-        new_card = await self._call_text_llm(prompt, temperature=0.45, max_tokens=6144, timeout=90.0, tag="PersonEval")
-        if not new_card or len(new_card) < 80 or "##" not in new_card:
+        new_subj = await self._call_text_llm(prompt, temperature=0.45, max_tokens=6144, timeout=90.0, tag="PersonEval")
+        if not new_subj or len(new_subj) < 80 or "##" not in new_subj:
             return ""
+        final_card = self.mem.stitch_person_card(person_name, facts_md, new_subj, old_card=old_card)
         card_path.parent.mkdir(parents=True, exist_ok=True)
-        card_path.write_text(new_card.strip() + "\n", encoding="utf-8")
+        card_path.write_text(final_card, encoding="utf-8")
         # Append concise audit line to wiki/log.md
         try:
             log_p = self.mem.wiki_dir / "log.md"
             rel = str(card_path.relative_to(self.mem.root)).replace("\\", "/")
-            line = f"- [{now_dt().strftime('%Y-%m-%d %H:%M')}] 更新 `{rel}`：基于客观聊天摘要重评主观印象\n"
+            line = f"- [{now_dt().strftime('%Y-%m-%d %H:%M')}] 更新 `{rel}`：低频重评主观层（永久事实已锁定保护）\n"
             with log_p.open("a", encoding="utf-8") as f:
                 f.write(line)
         except Exception:
             pass
-        logger.info("[PersonEval] %s updated (%d chars)", card_path.name, len(new_card))
-        return new_card
+        logger.info("[PersonEval] %s updated (%d chars, locked_facts=%d)", card_path.name, len(final_card), len(facts.get("locked_facts") or {}))
+        return final_card
 
     def _refresh_today_summary_from_chats(self) -> None:
         """Rebuilds lightweight today_summary.md directly from today's objective chat summaries (zero extra LLM cost)."""
@@ -291,7 +387,20 @@ class WikiCompiler:
                 return
             self._refresh_today_summary_from_chats()
             if not is_group and chat_name:
-                await self.evaluate_person_card(chat_id, person_name=chat_name)
+                # Layer 1: incremental hard-fact upsert (protected against deletion & unknown-degradation)
+                await self.extract_and_merge_person_facts(
+                    chat_id,
+                    person_name=chat_name,
+                    episode_summary=str(rec.get("summary") or ""),
+                    date_str=str(rec.get("date") or today_str()),
+                )
+                # Layer 2: low-frequency subjective card evolution (every 3 episodes, on quiet flush, or first creation)
+                card_exists = self.mem.resolve_person_wiki_path(chat_name, chat_id).exists()
+                cnt = self._eval_episode_counts.get(chat_id, 0) + 1
+                self._eval_episode_counts[chat_id] = cnt
+                if flush_all or not card_exists or cnt >= 3:
+                    self._eval_episode_counts[chat_id] = 0
+                    await self.evaluate_person_card(chat_id, person_name=chat_name)
 
     async def daily_compile(self, date_str: str | None = None) -> bool:
         """Compiles one full day's raw/YYYY/MM/DD.jsonl into timeline/ + rolling INDEX.md + wiki/."""

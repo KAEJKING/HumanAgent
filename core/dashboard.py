@@ -70,6 +70,12 @@ _HTML_PAGE = r"""<!doctype html>
   .evt-time { font-weight: 600; color: var(--accent); margin-right: 5px; font-size: 11.5px; }
   .arc { background: #f4f8f7; border: 1px solid #d9eae5; border-radius: 8px; padding: 7px 10px; margin-bottom: 7px; font-size: 12px; }
   .empty { color: var(--muted); font-size: 12.5px; padding: 6px 0; }
+  .pager { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-top: 8px; margin-top: 6px; border-top: 1px solid #f0ece5; font-size: 12px; color: var(--muted); }
+  .pager-btns { display: flex; align-items: center; gap: 4px; }
+  .pager button { border: 1px solid var(--line); background: #faf8f4; color: var(--ink); border-radius: 7px; padding: 3px 9px; font-size: 11.5px; cursor: pointer; }
+  .pager button:hover:not(:disabled) { border-color: #c8bfb2; background: #f2ede5; }
+  .pager button:disabled { opacity: 0.4; cursor: default; }
+  .date-sel { border: 1px solid var(--line); background: #faf8f4; color: var(--ink); border-radius: 999px; padding: 2px 8px; font-size: 11.5px; cursor: pointer; }
   .mobile-nav { display: none; }
   @media (max-width: 1024px) {
     html, body { height: auto; min-height: 100dvh; overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; }
@@ -115,6 +121,15 @@ _HTML_PAGE = r"""<!doctype html>
       <h2>实时内心独白（嘴上 vs 心里）<span class="badge" id="mood-badge">待更新</span></h2>
       <div id="warmth-box"></div>
       <div class="scroll" id="thoughts-list"><div class="empty">聊一轮后这里会实时浮现她的第一人称心里话...</div></div>
+      <div class="pager" id="thoughts-pager" style="display:none;">
+        <span id="pager-info">第 1 / 1 页</span>
+        <div class="pager-btns">
+          <button id="pg-first" onclick="goThoughtPage(1)">首页</button>
+          <button id="pg-prev" onclick="goThoughtPage(thoughtPage - 1)">上一页</button>
+          <button id="pg-next" onclick="goThoughtPage(thoughtPage + 1)">下一页</button>
+          <button id="pg-last" onclick="goThoughtPage(thoughtTotalPages)">末页</button>
+        </div>
+      </div>
     </section>
   </div>
   <div class="col">
@@ -158,7 +173,13 @@ _HTML_PAGE = r"""<!doctype html>
   </div>
   <div class="col">
     <section class="card grow" id="sec-world">
-      <h2>今日世界时间轴 & 支线 <span class="badge" id="evt-count">0 条</span></h2>
+      <h2>
+        <span>世界时间轴 & 支线</span>
+        <span style="display:flex;align-items:center;gap:6px;">
+          <select class="date-sel" id="world-date-sel" onchange="pickWorldDate(this.value)" style="display:none;"></select>
+          <span class="badge" id="evt-count">0 条</span>
+        </span>
+      </h2>
       <div class="scroll">
         <div id="arcs-list"></div>
         <div id="events-list"><div class="empty">今日暂无世界事件</div></div>
@@ -175,6 +196,10 @@ _HTML_PAGE = r"""<!doctype html>
 <script>
 let selectedPerson = null;
 let thoughtFilter = '__ALL__';
+let thoughtPage = 1;
+let thoughtTotalPages = 1;
+const thoughtPageSize = 20;
+let selectedWorldDate = '';
 let personView = 'card';
 let midMode = 'diary';
 let selectedDiary = null;
@@ -195,10 +220,23 @@ function switchMid(m){
   document.getElementById('diary-dates').style.display = m==='diary' ? 'flex' : 'none';
 }
 function pickDiary(d){ selectedDiary = d; refresh(); }
-async function refresh(){
+function pickWorldDate(wd){ selectedWorldDate = wd; refresh(); }
+function goThoughtPage(p){
+  const np = Math.max(1, Math.min(thoughtTotalPages || 1, Number(p) || 1));
+  if (np === thoughtPage) return;
+  thoughtPage = np;
+  refresh(true);
+}
+async function refresh(scrollThoughtsTop){
   try{
-    const r = await fetch('/api/state', {cache:'no-store'});
+    const stUrl = selectedWorldDate ? (`/api/state?world_date=${encodeURIComponent(selectedWorldDate)}`) : '/api/state';
+    const thUrl = `/api/thoughts?speaker=${encodeURIComponent(thoughtFilter)}&page=${thoughtPage}&page_size=${thoughtPageSize}`;
+    const [r, rt] = await Promise.all([
+      fetch(stUrl, {cache:'no-store'}),
+      fetch(thUrl, {cache:'no-store'}),
+    ]);
     const d = await r.json();
+    const td = await rt.json();
     document.getElementById('title').textContent = (d.self_name || 'Agent') + ' · 实时内心看板';
     document.getElementById('outfit').textContent = d.outfit ? ('穿搭：' + d.outfit) : '';
     const mealsWrap = document.getElementById('meals-wrap');
@@ -239,15 +277,12 @@ async function refresh(){
 
     const people = d.people || {};
     const pNames = Object.keys(people);
-    const allThs = (d.inner_thoughts || []).slice().reverse();
-    const isEvtThought = t => t.kind === 'world_event' || t.chat_id === '__world_event__';
-    const chatThs = allThs.filter(t => !isEvtThought(t));
-    const evtThoughts = allThs.filter(isEvtThought);
+    const evtThoughts = d.event_thoughts || [];
     const nameSet = new Set(pNames);
-    chatThs.forEach(t => { if (t.speaker_name) nameSet.add(t.speaker_name); });
+    (td.speakers || []).forEach(n => { if (n) nameSet.add(n); });
     const allNames = Array.from(nameSet);
 
-    if (thoughtFilter !== '__ALL__' && !nameSet.has(thoughtFilter)) thoughtFilter = '__ALL__';
+    if (thoughtFilter !== '__ALL__' && !nameSet.has(thoughtFilter)) { thoughtFilter = '__ALL__'; thoughtPage = 1; }
     if (!selectedPerson || !people[selectedPerson]) selectedPerson = pNames[0] || null;
 
     document.getElementById('global-tabs').innerHTML =
@@ -256,24 +291,37 @@ async function refresh(){
         `<button class="tab ${n===thoughtFilter?'active':''}" onclick="pickFilter('${esc(n)}')">${esc(n)}</button>`
       ).join('');
 
-    const ths = thoughtFilter === '__ALL__' ? chatThs : chatThs.filter(t => t.speaker_name === thoughtFilter);
-    if(ths.length){
-      const top = ths[0];
+    const ths = td.items || [];
+    const top = td.latest || ths[0] || null;
+    thoughtPage = td.page || 1;
+    thoughtTotalPages = td.total_pages || 1;
+    const totalThs = td.total || 0;
+    const pagerEl = document.getElementById('thoughts-pager');
+    if (top) {
       document.getElementById('mood-badge').textContent = (top.mood || '平静') + ' · ' + (top.warmth ?? '-') + '/100';
       document.getElementById('warmth-box').innerHTML =
         `<div class="warmth-wrap">对「${esc(top.speaker_name)}」实时温度：<b>${top.warmth ?? '-'}</b> / 100<div class="warmth-bar"><div class="warmth-fill" style="width:${Math.max(0,Math.min(100,top.warmth||0))}%"></div></div></div>`;
-      document.getElementById('thoughts-list').innerHTML = ths.slice(0,25).map(t=>`
+      const listEl = document.getElementById('thoughts-list');
+      listEl.innerHTML = ths.map(t=>`
         <div class="thought-item">
           <div class="thought-head">
-            <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${esc(t.speaker_name)}</b> · ${esc((t.time||'').slice(0,5))}</span>
+            <span><b style="cursor:pointer" onclick="pickFilter('${esc(t.speaker_name)}')">${esc(t.speaker_name)}</b> · ${esc((t.date||'').slice(5))} ${esc((t.time||'').slice(0,5))}</span>
             <span class="badge">${esc(t.mood || '平静')} · ${t.warmth ?? '-'}</span>
           </div>
           <div class="thought-os">「${esc(t.thought)}」</div>
           <div class="thought-ctx">TA：${esc(t.user_said)}<br/>她：${esc(t.bot_said)}</div>
         </div>`).join('');
+      if (scrollThoughtsTop) listEl.scrollTop = 0;
+      pagerEl.style.display = totalThs > 0 ? 'flex' : 'none';
+      document.getElementById('pager-info').textContent = `第 ${thoughtPage} / ${thoughtTotalPages} 页 · 共 ${totalThs} 条`;
+      document.getElementById('pg-first').disabled = thoughtPage <= 1;
+      document.getElementById('pg-prev').disabled = thoughtPage <= 1;
+      document.getElementById('pg-next').disabled = thoughtPage >= thoughtTotalPages;
+      document.getElementById('pg-last').disabled = thoughtPage >= thoughtTotalPages;
     } else {
       document.getElementById('mood-badge').textContent = '待更新';
       document.getElementById('warmth-box').innerHTML = '';
+      pagerEl.style.display = 'none';
       document.getElementById('thoughts-list').innerHTML =
         `<div class="empty">${thoughtFilter==='__ALL__' ? '聊一轮后这里会实时浮现她的第一人称心里话...' : '暂时还没有关于「' + esc(thoughtFilter) + '」的实时内心独白'}</div>`;
     }
@@ -288,7 +336,7 @@ async function refresh(){
     const diaries = d.diaries || [];
     if(diaries.length){
       if(!selectedDiary || !diaries.some(x=>x.date===selectedDiary)) selectedDiary = diaries[0].date;
-      document.getElementById('diary-dates').innerHTML = diaries.slice(0,5).map(x=>
+      document.getElementById('diary-dates').innerHTML = diaries.slice(0,12).map(x=>
         `<button class="tab ${x.date===selectedDiary?'active':''}" style="padding:2px 7px;font-size:11px;" onclick="pickDiary('${esc(x.date)}')">${esc(x.date.slice(5))}</button>`
       ).join('');
       const cur = diaries.find(x=>x.date===selectedDiary) || diaries[0];
@@ -296,6 +344,20 @@ async function refresh(){
     } else {
       document.getElementById('diary-dates').innerHTML = '';
       document.getElementById('diary-md').textContent = '今晚 23:35 会自动写下第一篇睡前私密日记...';
+    }
+
+    const wDates = d.world_dates || [];
+    const wSel = document.getElementById('world-date-sel');
+    if (wDates.length) {
+      if (!selectedWorldDate || !wDates.includes(selectedWorldDate)) selectedWorldDate = d.world_date || wDates[0];
+      wSel.style.display = '';
+      const curOpts = Array.from(wSel.options).map(o => o.value).join(',');
+      if (curOpts !== wDates.join(',')) {
+        wSel.innerHTML = wDates.map(dt => `<option value="${esc(dt)}">${esc(dt)}</option>`).join('');
+      }
+      wSel.value = selectedWorldDate;
+    } else {
+      wSel.style.display = 'none';
     }
 
     const arcs = d.active_arcs || [];
@@ -323,10 +385,10 @@ async function refresh(){
             : '';
           return `<div class="evt"><span class="evt-time">[${esc(e.time)}]</span>${esc(sum)}${txHtml}${osHtml}</div>`;
         }).join('')
-      : '<div class="empty">今日暂无世界事件</div>';
+      : '<div class="empty">该日暂无世界事件</div>';
   }catch(e){}
 }
-function pickFilter(n){ thoughtFilter = n; if (n !== '__ALL__') selectedPerson = n; refresh(); }
+function pickFilter(n){ thoughtFilter = n; thoughtPage = 1; if (n !== '__ALL__') selectedPerson = n; refresh(true); }
 function switchMobileTab(k){
   ['thoughts','world','person','diary'].forEach(id => {
     const sec = document.getElementById('sec-' + id);
@@ -371,8 +433,90 @@ class MindDashboardServer:
         self.access_token = (access_token or "").strip()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._thoughts_lock = threading.Lock()
+        self._thoughts_sig: tuple[int, int] = (0, 0)
+        self._thoughts_all: list[dict[str, Any]] = []
 
-    def _build_state(self) -> dict[str, Any]:
+    def _get_all_thoughts_cached(self) -> list[dict[str, Any]]:
+        """Reads and caches ALL persisted inner thoughts (newest first), reloading only when the file changes."""
+        p = self.mem.inner_thoughts_path
+        if not p.exists():
+            return []
+        try:
+            st = p.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return []
+        with self._thoughts_lock:
+            if sig == self._thoughts_sig and self._thoughts_all:
+                return self._thoughts_all
+            items: list[dict[str, Any]] = []
+            try:
+                for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                        if isinstance(obj, dict):
+                            items.append(obj)
+                    except Exception:
+                        continue
+            except Exception:
+                return self._thoughts_all
+            items.reverse()  # newest first
+            self._thoughts_sig = sig
+            self._thoughts_all = items
+            return self._thoughts_all
+
+    def _build_thoughts_page(self, *, speaker: str = "__ALL__", page: int = 1, page_size: int = 20) -> dict[str, Any]:
+        all_items = self._get_all_thoughts_cached()
+        chat_items = [
+            t for t in all_items
+            if t.get("kind") != "world_event" and t.get("chat_id") != "__world_event__"
+        ]
+        speakers: list[str] = []
+        seen_sp: set[str] = set()
+        for t in chat_items:
+            sp = str(t.get("speaker_name") or "").strip()
+            if sp and sp not in seen_sp:
+                seen_sp.add(sp)
+                speakers.append(sp)
+        filtered = chat_items if (not speaker or speaker == "__ALL__") else [
+            t for t in chat_items if str(t.get("speaker_name") or "") == speaker
+        ]
+        ps = max(5, min(100, int(page_size or 20)))
+        total = len(filtered)
+        total_pages = max(1, (total + ps - 1) // ps)
+        pg = max(1, min(total_pages, int(page or 1)))
+        start = (pg - 1) * ps
+        return {
+            "items": filtered[start : start + ps],
+            "latest": filtered[0] if filtered else None,
+            "total": total,
+            "page": pg,
+            "page_size": ps,
+            "total_pages": total_pages,
+            "speakers": speakers,
+        }
+
+    def _list_world_dates(self) -> list[str]:
+        if not self.world_events_dir or not self.world_events_dir.exists():
+            return []
+        dates: list[str] = []
+        for fp in self.world_events_dir.rglob("*.json"):
+            if fp.name == "state.json":
+                continue
+            try:
+                rel = fp.relative_to(self.world_events_dir).parts
+                if len(rel) == 3 and len(rel[0]) == 4 and len(rel[1]) == 2:
+                    dates.append(f"{rel[0]}-{rel[1]}-{fp.stem}")
+            except Exception:
+                continue
+        dates.sort(reverse=True)
+        return dates
+
+    def _build_state(self, *, world_date: str = "") -> dict[str, Any]:
         people: dict[str, str] = {}
         if self.mem.people_dir.exists():
             # Sort by most recently modified so active friends appear first
@@ -383,10 +527,15 @@ class MindDashboardServer:
                 except Exception:
                     pass
 
+        world_dates = self._list_world_dates()
+        active_wdate = (world_date or "").strip()
+        if not active_wdate or (world_dates and active_wdate not in world_dates):
+            active_wdate = today_str() if (not world_dates or today_str() in world_dates) else world_dates[0]
+
         world_events: list[dict[str, Any]] = []
         active_arcs: list[dict[str, Any]] = []
         if self.world_events_dir and self.world_events_dir.exists():
-            parts = today_str().split("-")
+            parts = active_wdate.split("-")
             if len(parts) == 3:
                 day_fp = self.world_events_dir / parts[0] / parts[1] / f"{parts[2]}.json"
                 if day_fp.exists():
@@ -400,6 +549,13 @@ class MindDashboardServer:
                     active_arcs = list(json.loads(st_fp.read_text(encoding="utf-8")).get("active_arcs") or [])
                 except Exception:
                     pass
+
+        all_thoughts = self._get_all_thoughts_cached()
+        evt_thoughts = [
+            t for t in all_thoughts
+            if (t.get("kind") == "world_event" or t.get("chat_id") == "__world_event__")
+            and str(t.get("date") or "") == active_wdate
+        ][:60]
 
         chat_summaries: dict[str, str] = {}
         if self.mem.chats_dir.exists():
@@ -416,7 +572,7 @@ class MindDashboardServer:
                             cname = str(obj.get("chat_name") or cname or fp.stem)
                             lines.append(f"[{str(obj.get('date',''))[5:]} {obj.get('time_range','')}] {obj.get('summary')}")
                     if cname and lines:
-                        chat_summaries[cname] = "\n\n".join(lines[-25:])
+                        chat_summaries[cname] = "\n\n".join(lines[-100:])
                 except Exception:
                     continue
 
@@ -428,10 +584,12 @@ class MindDashboardServer:
             "wallet": self.wallet_getter() if self.wallet_getter else None,
             "now_md": self.mem.read_now(),
             "today_summary": self.mem.read_today_summary(),
-            "inner_thoughts": self.mem.get_recent_inner_thoughts(limit=40),
-            "diaries": self.mem.list_diaries(limit=30),
+            "event_thoughts": evt_thoughts,
+            "diaries": self.mem.list_diaries(limit=365),
             "people": people,
             "chat_summaries": chat_summaries,
+            "world_date": active_wdate,
+            "world_dates": world_dates,
             "world_events": world_events,
             "active_arcs": active_arcs,
         }
@@ -489,7 +647,7 @@ class MindDashboardServer:
                     return
 
                 if not self._is_authorized(q_tok):
-                    if path == "/api/state":
+                    if path in ("/api/state", "/api/thoughts"):
                         self.send_response(401)
                         self.send_header("Content-Type", "application/json; charset=utf-8")
                         self.end_headers()
@@ -516,7 +674,29 @@ class MindDashboardServer:
                     return
 
                 if path == "/api/state":
-                    body = json.dumps(parent._build_state(), ensure_ascii=False).encode("utf-8")
+                    wdate = str((qs.get("world_date") or [""])[0]).strip()
+                    body = json.dumps(parent._build_state(world_date=wdate), ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if path == "/api/thoughts":
+                    sp = str((qs.get("speaker") or ["__ALL__"])[0]).strip()
+                    try:
+                        pg = int((qs.get("page") or ["1"])[0])
+                    except Exception:
+                        pg = 1
+                    try:
+                        ps = int((qs.get("page_size") or ["20"])[0])
+                    except Exception:
+                        ps = 20
+                    body = json.dumps(
+                        parent._build_thoughts_page(speaker=sp, page=pg, page_size=ps),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")

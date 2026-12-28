@@ -1,13 +1,185 @@
-"""External media providers for WeChatAgent (Voice HTTP 18081 & Z-Image-Turbo HTTP 18082)."""
+"""External media providers for WeChatAgent (Voice HTTP / MiniMax TTS & Z-Image-Turbo HTTP 18082)."""
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+import os
+import struct
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 logger = logging.getLogger("wechat_agent.providers")
+
+
+class FishAudioVoiceProvider:
+    """Hybrid VoiceProvider: Fish Audio Cloud TTS (`v1/tts`, 0 VRAM) + local CPU SenseVoice ASR (port 18081)."""
+
+    name = "fish_audio_voice"
+
+    def __init__(
+        self,
+        *,
+        api_key: str = "",
+        secrets_path: Path | None = None,
+        api_url: str = "https://api.fish.audio/v1/tts",
+        reference_id: str = "",
+        model: str = "",
+        asr_url: str = "http://127.0.0.1:18081",
+    ) -> None:
+        self.api_url = api_url.rstrip("/")
+        self.reference_id = reference_id.strip()
+        self.model = model.strip()
+        self.asr_url = asr_url.rstrip("/")
+        self._api_key = (api_key or os.getenv("FISH_API_KEY") or "").strip()
+        if not self._api_key and secrets_path and Path(secrets_path).exists():
+            try:
+                sec = json.loads(Path(secrets_path).read_text(encoding="utf-8"))
+                self._api_key = str(sec.get("fish_api_key") or sec.get("api_key") or "").strip()
+            except Exception as e:
+                logger.warning("Failed reading Fish Audio secrets %s: %r", secrets_path, e)
+        self._fallback = LocalHttpVoiceProvider(self.asr_url)
+        self._healthy = bool(self._api_key)
+
+    async def health(self) -> bool:
+        return bool(self._api_key)
+
+    async def tts(self, text: str, *, speed: float = 1.0) -> bytes | None:
+        txt = (text or "").strip()
+        if not txt or not self._api_key:
+            return None
+        spd = max(0.85, min(1.25, float(speed or 1.0)))
+        payload: dict[str, Any] = {
+            "text": txt,
+            "format": "wav",
+            "sample_rate": 24000,
+            "temperature": 0.9,
+            "top_p": 0.85,
+            "prosody": {"speed": round(spd, 2), "volume": 0},
+        }
+        if self.reference_id:
+            payload["reference_id"] = self.reference_id
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        if self.model:
+            headers["model"] = self.model
+
+        for attempt in range(1, 4):
+            try:
+                async with httpx.AsyncClient(timeout=25.0) as c:
+                    r = await c.post(self.api_url, json=payload, headers=headers)
+                    if r.status_code == 200 and r.content and len(r.content) > 1000:
+                        self._healthy = True
+                        raw = r.content
+                        # Patch Fish Audio streaming WAV placeholder chunk sizes (0xffffffff) so WeChat SILK reads exact duration
+                        if len(raw) >= 44 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE" and raw[36:40] == b"data":
+                            raw = (
+                                b"RIFF"
+                                + struct.pack("<I", len(raw) - 8)
+                                + raw[8:40]
+                                + struct.pack("<I", len(raw) - 44)
+                                + raw[44:]
+                            )
+                        return raw
+                    logger.warning("Fish Audio TTS attempt %d/3 HTTP %s: %s", attempt, r.status_code, r.text[:200])
+                    if r.status_code in (400, 401, 402, 403, 404):
+                        return None
+            except Exception as e:
+                logger.warning("Fish Audio TTS attempt %d/3 failed: %r", attempt, e)
+            if attempt < 3:
+                await asyncio.sleep(0.5 * attempt)
+        return None
+
+    async def asr(self, audio_b64: str) -> str:
+        return await self._fallback.asr(audio_b64)
+
+
+class MiniMaxVoiceProvider:
+    """Hybrid VoiceProvider: MiniMax Cloud TTS (`t2a_v2`, 0 VRAM) + local CPU SenseVoice ASR (port 18081)."""
+
+    name = "minimax_voice"
+
+    def __init__(
+        self,
+        *,
+        api_key: str = "",
+        secrets_path: Path | None = None,
+        api_url: str = "https://api.minimaxi.com/v1/t2a_v2",
+        model: str = "speech-2.6-hd",
+        voice_id: str = "Chinese (Mandarin)_Warm_Girl",
+        speed: float = 1.0,
+        vol: float = 1.0,
+        pitch: int = 0,
+        asr_url: str = "http://127.0.0.1:18081",
+    ) -> None:
+        self.api_url = api_url.rstrip("/")
+        self.model = model
+        self.voice_id = voice_id
+        self.speed = float(speed)
+        self.vol = float(vol)
+        self.pitch = int(pitch)
+        self.asr_url = asr_url.rstrip("/")
+        self._api_key = (api_key or os.getenv("MINIMAX_API_KEY") or "").strip()
+        if not self._api_key and secrets_path and Path(secrets_path).exists():
+            try:
+                sec = json.loads(Path(secrets_path).read_text(encoding="utf-8"))
+                self._api_key = str(sec.get("api_key") or "").strip()
+            except Exception as e:
+                logger.warning("Failed reading voice secrets %s: %r", secrets_path, e)
+        self._fallback = LocalHttpVoiceProvider(self.asr_url)
+        self._healthy = bool(self._api_key)
+
+    async def health(self) -> bool:
+        return bool(self._api_key) or await self._fallback.health()
+
+    async def tts(self, text: str) -> bytes | None:
+        txt = (text or "").strip()
+        if not txt:
+            return None
+        if self._api_key:
+            payload = {
+                "model": self.model,
+                "text": txt,
+                "stream": False,
+                "voice_setting": {
+                    "voice_id": self.voice_id,
+                    "speed": self.speed,
+                    "vol": self.vol,
+                    "pitch": self.pitch,
+                },
+                "audio_setting": {
+                    "sample_rate": 24000,
+                    "format": "wav",
+                    "channel": 1,
+                },
+            }
+            headers = {
+                "Authorization": f"Bearer {self._api_key}",
+                "Content-Type": "application/json",
+            }
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as c:
+                    r = await c.post(self.api_url, json=payload, headers=headers)
+                    if r.status_code == 200:
+                        res = r.json() or {}
+                        br = res.get("base_resp") or {}
+                        audio_hex = (res.get("data") or {}).get("audio") or ""
+                        if br.get("status_code") == 0 and audio_hex:
+                            self._healthy = True
+                            return bytes.fromhex(audio_hex)
+                        logger.warning("MiniMax TTS error resp: %s", br)
+                    else:
+                        logger.warning("MiniMax TTS HTTP %s: %s", r.status_code, r.text[:200])
+            except Exception as e:
+                logger.warning("MiniMax TTS failed, falling back to local TTS: %r", e)
+        return await self._fallback.tts(txt)
+
+    async def asr(self, audio_b64: str) -> str:
+        return await self._fallback.asr(audio_b64)
 
 
 class LocalHttpVoiceProvider:

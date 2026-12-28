@@ -24,12 +24,16 @@ from core.memory import MemorySystem
 from core.prompts import CORE_PROMPTS_PATH, PromptStore
 from core.scheduler import LifeScheduler
 
+from actions.browser import BrowserAction
+from actions.moltbook import MoltbookAction, MoltbookNotificationWatcher
 from actions.moments import BrowseMomentsAction, InteractMomentAction, PostMomentAction
 from actions.perception import PerceptionSkillAction
 from actions.photo import DailyOutfitContext, DailyOutfitStore, PickAlbumPhotoAction, TakePhotoAction
 from actions.social import AddFriendAction, ReachOutAction, SendMemeAction
 from actions.voice import SendVoiceAction
 from actions.web_search import WebSearchAction
+from actions.vm_shell import VmShellAction
+from actions.workspace import WorkspaceAction
 from channels.cli import CLIChannel
 from channels.wechat_v4 import WeChatV4Channel
 from contexts.clock_cn import ClockCnContext
@@ -39,7 +43,7 @@ from contexts.real_world_signals import RealWorldSignalsContext
 from contexts.wallet import WalletAction, WalletContext, WalletStore
 from contexts.weather_hz import HangzhouWeatherContext
 from contexts.world_events import WorldEventsContext
-from providers import LocalHttpVoiceProvider, ZImageTurboProvider
+from providers import FishAudioVoiceProvider, LocalHttpVoiceProvider, MiniMaxVoiceProvider, ZImageTurboProvider
 
 logging.basicConfig(
     level=logging.INFO,
@@ -95,7 +99,29 @@ def build_runtime(
 
     # 2. Media Providers
     prov_cfg = cfg.get("providers") or {}
-    voice_provider = LocalHttpVoiceProvider(str((prov_cfg.get("voice") or {}).get("url") or "http://127.0.0.1:18081"))
+    v_cfg = prov_cfg.get("voice") or {}
+    v_type = str(v_cfg.get("type") or "").strip().lower()
+    if v_type in ("fish_audio", "fish"):
+        sec_rel = str(v_cfg.get("secrets_file") or "data/fish_secrets.json")
+        voice_provider = FishAudioVoiceProvider(
+            secrets_path=INSTANCE_DIR / sec_rel,
+            api_url=str(v_cfg.get("api_url") or "https://api.fish.audio/v1/tts"),
+            reference_id=str(v_cfg.get("reference_id") or v_cfg.get("voice_id") or ""),
+            model=str(v_cfg.get("model") or ""),
+            asr_url=str(v_cfg.get("asr_url") or v_cfg.get("url") or "http://127.0.0.1:18081"),
+        )
+    elif v_type == "minimax":
+        sec_rel = str(v_cfg.get("secrets_file") or "data/voice_secrets.json")
+        voice_provider = MiniMaxVoiceProvider(
+            secrets_path=INSTANCE_DIR / sec_rel,
+            api_url=str(v_cfg.get("api_url") or "https://api.minimaxi.com/v1/t2a_v2"),
+            model=str(v_cfg.get("model") or "speech-2.6-hd"),
+            voice_id=str(v_cfg.get("voice_id") or "Chinese (Mandarin)_Warm_Girl"),
+            speed=float(v_cfg.get("speed") or 1.0),
+            asr_url=str(v_cfg.get("asr_url") or v_cfg.get("url") or "http://127.0.0.1:18081"),
+        )
+    else:
+        voice_provider = LocalHttpVoiceProvider(str(v_cfg.get("url") or "http://127.0.0.1:18081"))
     image_provider = ZImageTurboProvider(str((prov_cfg.get("image") or {}).get("url") or "http://127.0.0.1:18082"))
     engine.set_voice_provider(voice_provider)
 
@@ -123,6 +149,7 @@ def build_runtime(
         engine.register_context(signals_ctx)
     wallet_store = WalletStore(INSTANCE_DIR / "data" / "wallet.json", prompts=prompts)
     engine.register_context(WalletContext(wallet_store))
+    engine.register_now_listener(wallet_store.settle_life_update)
 
     world_events_ctx = None
     if "world_events" in enabled_ctx:
@@ -165,6 +192,10 @@ def build_runtime(
         "add_friend": AddFriendAction(),
         "send_meme": meme_action,
         "web_search": WebSearchAction(),
+        "use_browser": BrowserAction(),
+        "moltbook": MoltbookAction(INSTANCE_DIR / "data" / "moltbook_credentials.json"),
+        "my_workspace": WorkspaceAction(INSTANCE_DIR / "data" / "workspace"),
+        "vm_shell": VmShellAction(INSTANCE_DIR / "data" / "vm_config.json", instance_dir=INSTANCE_DIR),
         "check_wallet": WalletAction(wallet_store),
         "check_life_info": PerceptionSkillAction(
             outfit_ctx=outfit_ctx,
@@ -194,9 +225,19 @@ def build_runtime(
         if not cli_mode
         else None
     )
+    moltbook_watcher = (
+        MoltbookNotificationWatcher(
+            engine=engine,
+            credentials_path=INSTANCE_DIR / "data" / "moltbook_credentials.json",
+            state_path=INSTANCE_DIR / "data" / "seen_moltbook_events.json",
+            poll_interval_sec=120.0,
+        )
+        if (not cli_mode and "moltbook" in enabled_act)
+        else None
+    )
     dash_host = str(cfg.get("dashboard_host") or "127.0.0.1").strip()
     dash_port = int(cfg.get("dashboard_port") or 0)
-    return engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, wallet_store, clock_ctx, dash_host, dash_port
+    return engine, scheduler, weather_ctx, moment_watcher, moltbook_watcher, outfit_store, meal_store, wallet_store, clock_ctx, dash_host, dash_port
 
 
 def _load_or_create_dashboard_token(path: Path) -> str:
@@ -211,7 +252,7 @@ def _load_or_create_dashboard_token(path: Path) -> str:
 
 
 async def amain(args: argparse.Namespace) -> None:
-    engine, scheduler, weather_ctx, moment_watcher, outfit_store, meal_store, wallet_store, clock_ctx, dash_host, dash_port = build_runtime(
+    engine, scheduler, weather_ctx, moment_watcher, moltbook_watcher, outfit_store, meal_store, wallet_store, clock_ctx, dash_host, dash_port = build_runtime(
         INSTANCE_DIR / "config.yaml", cli_mode=args.cli
     )
 
@@ -274,6 +315,7 @@ async def amain(args: argparse.Namespace) -> None:
                 dashboard.start()
             sched_task = asyncio.create_task(scheduler.run_forever())
             watcher_task = asyncio.create_task(moment_watcher.run_forever()) if moment_watcher else None
+            mb_watcher_task = asyncio.create_task(moltbook_watcher.run_forever()) if moltbook_watcher else None
             try:
                 await engine.channel.start(engine.on_inbound_event)
             finally:
@@ -285,6 +327,10 @@ async def amain(args: argparse.Namespace) -> None:
                     moment_watcher.stop()
                 if watcher_task:
                     watcher_task.cancel()
+                if moltbook_watcher:
+                    moltbook_watcher.stop()
+                if mb_watcher_task:
+                    mb_watcher_task.cancel()
     finally:
         await engine.stop_mcp_servers()
 

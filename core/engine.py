@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from agents import Agent, FunctionTool, ModelSettings, Runner
-from agents.agent import StopAtTools
 from PIL import Image
+from pydantic import BaseModel, Field
 from agents.mcp import MCPServerStdio, MCPServerStreamableHttp
 
 from .compiler import WikiCompiler
@@ -42,6 +42,46 @@ _IMAGE_REF_CUE_RE = re.compile(
     r"(?:这张图|那张图|图里|图上|图片|照片里|照片上|原图|拍得|拍的|上面写着|字写着|右下角|左下角|背景里|放大看|看清)",
     flags=re.I,
 )
+
+
+class ChatTurnOutput(BaseModel):
+    """Structured per-turn output: emits live first-person feeling/mood/warmth before the reply in one single LLM pass."""
+
+    inner_feeling: str = Field(
+        description="角色第一人称的当下心境与私密小想法（25~80字，展示在情绪面板里；紧扣此刻对话真实闪过的心情、心动、吐槽或纠结，不复述旧背景）"
+    )
+    mood: str = Field(description="2~4字此刻情绪，如 开心、嘴硬心软、有点委屈、松弛")
+    warmth: int = Field(ge=0, le=100, description="0~100 此刻对对方的真实温度")
+    reply: str = Field(
+        description="真正要发出去的微信口语（多条短气泡用换行隔开；若本轮已调用 send_voice 发语音或不想接话，严格填 [SILENT]）"
+    )
+
+
+def _unpack_turn_output(final_output: Any) -> tuple[str, str, str, int | None]:
+    """Extracts (reply, inner_feeling, mood, warmth) from ChatTurnOutput or raw fallback text."""
+    if isinstance(final_output, ChatTurnOutput):
+        feeling = (final_output.inner_feeling or "").strip()
+        if feeling.startswith(("[不提供", "（不提供", "无法提供")):
+            feeling = ""
+        return (
+            str(final_output.reply or "").strip(),
+            feeling,
+            str(final_output.mood or "平静").strip()[:16],
+            max(0, min(100, int(final_output.warmth))),
+        )
+    if isinstance(final_output, dict):
+        feeling = str(final_output.get("inner_feeling") or final_output.get("thought") or "").strip()
+        if feeling.startswith(("[不提供", "（不提供", "无法提供")):
+            feeling = ""
+        w_raw = final_output.get("warmth")
+        w_val = max(0, min(100, int(w_raw))) if w_raw is not None else None
+        return (
+            str(final_output.get("reply") or "").strip(),
+            feeling,
+            str(final_output.get("mood") or "平静").strip()[:16],
+            w_val,
+        )
+    return str(final_output or "").strip(), "", "", None
 
 
 def _shrink_data_url(raw_b64: str, max_side: int = 768, quality: int = 80) -> str:
@@ -101,10 +141,16 @@ class HumanAgentEngine:
         self._batch_first_ts: dict[str, float] = {}
         self._pending_tasks: dict[str, asyncio.Task[Any]] = {}
         self._delta_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
         self._turns_since_delta: dict[str, int] = {}
         self._retry_counts: dict[str, int] = {}
+        self._now_listeners: list[Any] = []
 
     # ── External Registration APIs ──
+
+    def register_now_listener(self, fn: Any) -> None:
+        """Registers an async callback invoked in the background whenever update_now commits a new state."""
+        self._now_listeners.append(fn)
 
     def register_channel(self, channel: ChannelProtocol) -> None:
         self.channel = channel
@@ -212,7 +258,26 @@ class HumanAgentEngine:
     # Core high-frequency tools always exposed on turn 1 in active chat; all other tools are
     # dynamically loaded on-demand via `search_tools` (universal client-side deferred loading
     # using openai-agents' per-turn `FunctionTool.is_enabled`, works on ALL ChatCompletions models!).
-    _CORE_CHAT_TOOLS: frozenset[str] = frozenset({"recall_memory", "send_voice", "send_meme", "check_life_info"})
+    _CORE_CHAT_TOOLS: frozenset[str] = frozenset({
+        "recall_memory",
+        "web_search",
+        "moltbook",
+        "my_workspace",
+        "vm_shell",
+        "send_voice",
+        "send_meme",
+        "check_life_info",
+        "update_personal_notes",
+        "start_background_task",
+    })
+    _BG_EXCLUDED_ACTIONS: frozenset[str] = frozenset({
+        "send_voice",
+        "send_meme",
+        "contact_person",
+        "post_moment",
+        "comment_moment",
+        "add_friend",
+    })
 
     def _build_kernel_tools(
         self,
@@ -252,43 +317,144 @@ class HumanAgentEngine:
         )
 
         # 2. Built-in update_now (LLM maintains her own live awareness, structured in_scene flag & wake clock)
-        async def _update_now(ctx: Any, args_json: str) -> str:
-            args = json.loads(args_json or "{}")
-            flags["updated_now"] = True
-            in_sc = args.get("in_scene")
-            return await self.mem.update_now(
-                current=str(args.get("current") or "发会儿呆"),
-                done_append=str(args.get("done_append") or ""),
-                next_plan=str(args.get("next_plan") or ""),
-                next_check_minutes=int(args.get("next_check_minutes") or 40),
-                going_to_sleep=bool(args.get("going_to_sleep", False)),
-                in_scene=(bool(in_sc) if in_sc is not None else None),
-                scene_name=str(args.get("scene_name") or ""),
-            )
+        if scope != "background":
+            async def _update_now(ctx: Any, args_json: str) -> str:
+                args = json.loads(args_json or "{}")
+                flags["updated_now"] = True
+                in_sc = args.get("in_scene")
+                cur_txt = str(args.get("current") or "发会儿呆")
+                done_txt = str(args.get("done_append") or "")
+                res = await self.mem.update_now(
+                    current=cur_txt,
+                    done_append=done_txt,
+                    next_plan=str(args.get("next_plan") or ""),
+                    next_check_minutes=int(args.get("next_check_minutes") or 40),
+                    going_to_sleep=bool(args.get("going_to_sleep", False)),
+                    in_scene=(bool(in_sc) if in_sc is not None else None),
+                    scene_name=str(args.get("scene_name") or ""),
+                )
+                for fn in self._now_listeners:
+                    try:
+                        asyncio.create_task(fn(current=cur_txt, done_append=done_txt, env=env))
+                    except Exception:
+                        pass
+                return res
 
-        raw_tools.append(
-            FunctionTool(
-                name="update_now",
-                description="更新此刻状态 now.md（正在做什么、是否外出活动、刚做完的事、待会儿打算及下次看手机时间）",
-                params_json_schema={
-                    "type": "object",
-                    "properties": {
-                        "current": {"type": "string", "description": "此刻在哪、正在做什么（简短一句白话）"},
-                        "done_append": {"type": "string", "description": "可选：刚完成翻篇的事"},
-                        "next_plan": {"type": "string", "description": "待会儿想做什么"},
-                        "next_check_minutes": {"type": "integer", "description": "多少分钟后再看手机（15~120）"},
-                        "going_to_sleep": {"type": "boolean", "description": "仅 22:30 后真准备关灯睡觉设 true"},
-                        "in_scene": {"type": "boolean", "description": "正身处进行中的外出/现场互动活动时设 true，否则 false"},
-                        "scene_name": {"type": "string", "description": "in_scene=true 时的极简现场名"},
+            raw_tools.append(
+                FunctionTool(
+                    name="update_now",
+                    description="更新此刻状态 now.md（正在做什么、是否外出活动、刚做完的事、待会儿打算及下次看手机时间）",
+                    params_json_schema={
+                        "type": "object",
+                        "properties": {
+                            "current": {"type": "string", "description": "此刻在哪、正在做什么（简短一句白话）"},
+                            "done_append": {"type": "string", "description": "可选：刚完成翻篇的事"},
+                            "next_plan": {"type": "string", "description": "待会儿想做什么"},
+                            "next_check_minutes": {"type": "integer", "description": "多少分钟后再看手机（15~120）"},
+                            "going_to_sleep": {"type": "boolean", "description": "仅 22:30 后真准备关灯睡觉设 true"},
+                            "in_scene": {"type": "boolean", "description": "正身处进行中的外出/现场互动活动时设 true，否则 false"},
+                            "scene_name": {"type": "string", "description": "in_scene=true 时的极简现场名"},
+                        },
+                        "required": ["current"],
                     },
-                    "required": ["current"],
-                },
-                on_invoke_tool=_update_now,
-                strict_json_schema=False,
+                    on_invoke_tool=_update_now,
+                    strict_json_schema=False,
+                )
             )
-        )
 
-        # 2.5 Optional spontaneous "回马枪" afterthought (chat scope only; auto-cancelled if user replies first!)
+            async def _update_personal_notes(ctx: Any, args_json: str) -> str:
+                """Safely updates the active personal plans/decisions section inside wiki/self.md without touching background."""
+                args = json.loads(args_json or "{}")
+                action = str(args.get("action") or "add").strip().lower()
+                item = clean_speech(str(args.get("item") or "")).strip(" -•")
+                detail = clean_speech(str(args.get("detail") or "")).strip()
+                if not item:
+                    return "请提供具体事项 item。"
+
+                sec_hdr = "## 正在推进的个人主线与待做决定"
+                self_path = self.mem.wiki_dir / "self.md"
+                raw_md = self_path.read_text(encoding="utf-8") if self_path.exists() else "# 关于我自己\n"
+                lines = raw_md.splitlines()
+
+                start_idx = -1
+                end_idx = len(lines)
+                for i, ln in enumerate(lines):
+                    if ln.strip() == sec_hdr:
+                        start_idx = i
+                        for j in range(i + 1, len(lines)):
+                            if lines[j].startswith("## "):
+                                end_idx = j
+                                break
+                        break
+
+                if start_idx == -1:
+                    # Insert right after H1 title so it sits prominently at the top of self.md
+                    ins = 1 if (lines and lines[0].startswith("# ")) else 0
+                    prefix = lines[:ins]
+                    suffix = lines[ins:]
+                    bullets: list[str] = []
+                else:
+                    prefix = lines[:start_idx]
+                    suffix = lines[end_idx:]
+                    bullets = [ln for ln in lines[start_idx + 1 : end_idx] if ln.strip().startswith("- ")]
+
+                md_date = now_dt().strftime("%m-%d")
+                item_key = item[:14]
+                if action == "done":
+                    new_bullets = [b for b in bullets if item_key not in b and item not in b]
+                    note_msg = f"完成个人主线「{item}」" + (f"：{detail}" if detail else "")
+                    await self.mem.append_raw_note("personal_decision", note_msg)
+                else:
+                    entry = f"- {item}" + (f"：{detail}" if detail else "") + f"（{md_date}更新）"
+                    replaced = False
+                    new_bullets = []
+                    for b in bullets:
+                        if item_key in b or item in b:
+                            new_bullets.append(entry)
+                            replaced = True
+                        else:
+                            new_bullets.append(b)
+                    if not replaced:
+                        new_bullets.append(entry)
+                    new_bullets = new_bullets[-8:]
+                    await self.mem.append_raw_note("personal_decision", f"推进/更新个人决定：{entry[2:]}")
+
+                body_block = [sec_hdr] + (new_bullets or ["- （暂无进行中的个人待办）"])
+                rebuilt_parts = []
+                if prefix:
+                    rebuilt_parts.append("\n".join(prefix).rstrip())
+                rebuilt_parts.append("\n".join(body_block))
+                if suffix and any(s.strip() for s in suffix):
+                    rebuilt_parts.append("\n".join(suffix).lstrip())
+                self.mem.write_file("wiki/self.md", "\n\n".join(rebuilt_parts).strip() + "\n")
+                return "已记进自己的个人主线档案（wiki/self.md）：" + (f"已划掉「{item}」" if action == "done" else f"「{item}」")
+
+            raw_tools.append(
+                FunctionTool(
+                    name="update_personal_notes",
+                    description=(
+                        "记录、推进或完成你自己正在折腾的个人主线、新点子、做出的决定或查完资料的结论（写入 wiki/self.md），"
+                        "让自己的生活和选择有连续性和后果，绝不光说不做。"
+                    ),
+                    params_json_schema={
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["add", "update", "done"],
+                                "description": "add=记下新计划/新决定；update=更新已有主线的新进展或拍板结果；done=已完成划掉",
+                            },
+                            "item": {"type": "string", "description": "事项短标题（4~20字，如 2027-03续租与看房对比 / 照片小站第一版）"},
+                            "detail": {"type": "string", "description": "具体进展、查到的关键数字、做出的决定或下一步动作（10~60字）"},
+                        },
+                        "required": ["action", "item"],
+                    },
+                    on_invoke_tool=_update_personal_notes,
+                    strict_json_schema=False,
+                )
+            )
+
+        # 2.5 Optional spontaneous "回马枪" afterthought & async background task callback (chat scope only)
         if scope == "chat":
             async def _afterthought(ctx: Any, args_json: str) -> str:
                 args = json.loads(args_json or "{}")
@@ -315,10 +481,53 @@ class HumanAgentEngine:
                 )
             )
 
+            async def _start_bg_task(ctx: Any, args_json: str) -> str:
+                args = json.loads(args_json or "{}")
+                goal = str(args.get("goal") or "").strip()
+                if not goal:
+                    return "请提供具体要后台查阅的目标 goal（写清链接/文件/要看的内容）"
+                cid = str(env.get("chat_id") or "")
+                existing = self._bg_tasks.get(cid)
+                if existing and not existing.done():
+                    return "后台已经在翻查上一件事了，看完会自动发消息汇报，不用重复派发。"
+                flags["background_task"] = goal
+                return (
+                    "已派发到后台异步查阅。你现在先自然简短回对方一句（比如“好，我先翻一下，看完跟你说”），"
+                    "后台真正翻完后会自动发新消息把结果汇报给对方。"
+                )
+
+            raw_tools.append(
+                FunctionTool(
+                    name="start_background_task",
+                    description=(
+                        "派发异步后台查阅任务（看完后会自动发微信汇报给对方）："
+                        "当对方让你去读多个文件、翻整个 GitHub 仓库/长网页攻略，或说“看完告诉我”时调用。"
+                    ),
+                    params_json_schema={
+                        "type": "object",
+                        "properties": {
+                            "goal": {
+                                "type": "string",
+                                "description": "具体要后台查阅的目标，写清网址、路径和想看清的问题",
+                            },
+                        },
+                        "required": ["goal"],
+                    },
+                    on_invoke_tool=_start_bg_task,
+                    strict_json_schema=False,
+                )
+            )
+
         # 3. All externally registered Actions matching this scope
         for act in self.actions.values():
-            if scope not in act.scopes:
-                continue
+            if scope == "background":
+                if act.name in self._BG_EXCLUDED_ACTIONS:
+                    continue
+                if "chat" not in act.scopes and "idle" not in act.scopes:
+                    continue
+            else:
+                if scope not in act.scopes:
+                    continue
             if scope == "chat" and not is_group and act.name == "add_friend":
                 continue
             if not act.is_available():
@@ -472,14 +681,13 @@ class HumanAgentEngine:
 
         # Immediately ingest & persist raw media/text so nothing is ever lost
         await self._ingest_event(ev)
-        await self.mem.postpone_wake_after_chat(min_minutes=10)
 
         # Cancel ONLY the pending debounce sleep timer (NEVER cancel an already-running LLM turn!)
         old = self._pending_tasks.get(chat_id)
         if old and not old.done():
             old.cancel()
 
-        wait_sec = random.uniform(1.8, 2.8) if ev.is_group else random.uniform(1.6, 2.5)
+        wait_sec = random.uniform(1.6, 2.4) if ev.is_group else random.uniform(0.9, 1.4)
         if ev.kind == "group_join":
             wait_sec = 1.0
 
@@ -576,9 +784,9 @@ class HumanAgentEngine:
                 if item.get("vision_url"):
                     active_img = item["vision_url"]
                     is_fresh_img = True
-            if not active_img and _IMAGE_REF_CUE_RE.search(" ".join(batch_texts)):
+            if not active_img:
                 cached, age = self.mem.get_active_image(chat_id, max_age_sec=300.0)
-                if cached:
+                if cached and (age <= 180.0 or _IMAGE_REF_CUE_RE.search(" ".join(batch_texts))):
                     active_img = cached
 
             env = {
@@ -598,7 +806,7 @@ class HumanAgentEngine:
             short_msgs = self.mem.get_fifo_window(chat_id, base_size=12, max_spill_buffer=5)
             oldest_short_ts = float(short_msgs[0].get("ts") or 0.0) if short_msgs else 0.0
             # In DM chat, `prior_sum` already bridges older per-chat summaries strictly BEFORE the live window
-            prior_sum = self.mem.format_chat_summaries(chat_id, limit=5, max_chars=650, before_ts=oldest_short_ts)
+            prior_sum = self.mem.format_chat_summaries(chat_id, limit=8, before_ts=oldest_short_ts)
             mem_ctx = self.mem.build_memory_context(
                 chat_id=chat_id,
                 is_group=is_group,
@@ -655,7 +863,7 @@ class HumanAgentEngine:
                     chat_id=chat_id,
                     exclude_after_ts=oldest_short_ts,
                     top_k=4,
-                    max_chars=900,
+                    max_chars=2400,
                 )
                 if (len(joined_q) >= 5 or has_recall_cue)
                 else ""
@@ -668,8 +876,17 @@ class HumanAgentEngine:
             prior_context = "\n\n".join(prior_parts)
 
             rhythm_hint, target_max_lines = self._sample_reply_rhythm(batch_texts, is_group=is_group)
+            warmth_hint = ""
+            if not is_group and hasattr(self.mem, "get_recent_inner_thoughts"):
+                for it in reversed(self.mem.get_recent_inner_thoughts(limit=20)):
+                    if str(it.get("chat_id") or "") == str(chat_id) and it.get("warmth") is not None:
+                        warmth_hint = (
+                            f"上一轮你对「{speaker_name}」的实时温度是 {int(it['warmth'])}/100，"
+                            "本轮 `warmth` 请在此基础上随当下对话平滑自然微调（平时一般浮动 ±1~8，除非真有明显惊喜或踩雷，不要剧烈跳变）。"
+                        )
+                        break
             scene_bullets = "\n".join(
-                f"- {s.strip()}" for s in (scene_note, voice_hint, img_hint) if s and s.strip()
+                f"- {s.strip()}" for s in (scene_note, voice_hint, img_hint, warmth_hint) if s and s.strip()
             )
 
             instructions = self.prompts.render(
@@ -740,14 +957,17 @@ class HumanAgentEngine:
                 model=self.llm.chat_model(),
                 model_settings=chat_settings,
                 tools=tools,
-                tool_use_behavior=StopAtTools(stop_at_tool_names=["send_voice"]),
+                output_type=ChatTurnOutput,
                 mcp_servers=self._mcp_servers,
             )
 
             raw_out = ""
+            turn_feeling = ""
+            turn_mood = ""
+            turn_warmth: int | None = None
             try:
-                res = await Runner.run(agent, run_input, max_turns=8)
-                raw_out = str(res.final_output or "").strip()
+                res = await Runner.run(agent, run_input)
+                raw_out, turn_feeling, turn_mood, turn_warmth = _unpack_turn_output(res.final_output)
             except Exception as e:
                 logger.warning("[%s] Primary ChatAgent failed (%r), retrying/fallback...", chat_id[:12], e)
                 try:
@@ -757,11 +977,11 @@ class HumanAgentEngine:
                         model=self.llm.chat_model(use_fallback=True),
                         model_settings=chat_settings,
                         tools=tools,
-                        tool_use_behavior=StopAtTools(stop_at_tool_names=["send_voice"]),
+                        output_type=ChatTurnOutput,
                         mcp_servers=self._mcp_servers,
                     )
-                    res = await Runner.run(fb_agent, run_input, max_turns=8)
-                    raw_out = str(res.final_output or "").strip()
+                    res = await Runner.run(fb_agent, run_input)
+                    raw_out, turn_feeling, turn_mood, turn_warmth = _unpack_turn_output(res.final_output)
                 except Exception as e2:
                     logger.error("[%s] ChatAgent retry/fallback also failed: %r", chat_id[:12], e2)
                     # Schedule one clean delayed recovery retry if no newer message supersedes this turn
@@ -815,6 +1035,27 @@ class HumanAgentEngine:
                         break
                     if idx > 0:
                         await asyncio.sleep(random.uniform(0.9, 2.0))
+                    # Guard against LLM mimicking "[语音] ..." from chat history instead of invoking send_voice
+                    m_voice_tag = re.match(r"^\s*[\[【]语音[\]】]\s*(.+)$", b, flags=re.S)
+                    if m_voice_tag:
+                        clean_vtxt = m_voice_tag.group(1).strip()
+                        if clean_vtxt and self.voice_provider and not flags.get("voice_sent_directly"):
+                            audio_bytes = await self.voice_provider.tts(clean_vtxt[:105])
+                            if audio_bytes and await self.channel.send_voice(chat_id, audio_bytes, transcript=clean_vtxt):
+                                flags["voice_sent_directly"] = True
+                                await self.mem.append_message(
+                                    chat_id=chat_id,
+                                    is_group=is_group,
+                                    role="assistant",
+                                    sender_id="__self__",
+                                    sender_name=self.self_display_name,
+                                    text=f"[语音] {clean_vtxt}",
+                                    kind="voice",
+                                )
+                                continue
+                        b = clean_vtxt
+                        if not b:
+                            continue
                     ok = await self.channel.send_text(chat_id, b)
                     if ok:
                         await self.mem.append_message(
@@ -832,6 +1073,7 @@ class HumanAgentEngine:
                     await asyncio.sleep(random.uniform(0.5, 1.1))
                     if att.kind == "image" and att.data_b64:
                         if await self.channel.send_image(chat_id, att.data_b64):
+                            self.mem.cache_image(chat_id, _shrink_data_url(att.data_b64))
                             await self.mem.append_message(
                                 chat_id=chat_id,
                                 is_group=is_group,
@@ -867,18 +1109,44 @@ class HumanAgentEngine:
                     )
                 )
 
-            # Trigger lightweight wiki delta ingest every 6 turns in active chat OR after 3 min quiet!
-            c_name = speaker_name if not is_group else str(self.mem.ensure_chat(chat_id, True).get("name") or chat_id[:12])
-            if not is_group and bubbles:
-                asyncio.create_task(
-                    self._record_inner_thought(
-                        chat_id=chat_id,
-                        speaker_id=speaker_id,
-                        speaker_name=speaker_name,
-                        user_said="；".join(t for t in batch_texts[-3:] if t.strip()),
-                        bot_said=" / ".join(bubbles),
+            # Optional async background task + proactive callback when finished
+            bg_goal = str(flags.get("background_task") or "").strip()
+            if bg_goal and self.channel:
+                existing_bg = self._bg_tasks.get(chat_id)
+                if not existing_bg or existing_bg.done():
+                    bg_task = asyncio.create_task(
+                        self._run_background_task_and_callback(
+                            chat_id=chat_id,
+                            is_group=is_group,
+                            speaker_id=speaker_id,
+                            speaker_name=speaker_name,
+                            goal=bg_goal,
+                        )
                     )
-                )
+                    self._bg_tasks[chat_id] = bg_task
+
+            # Persist same-turn structured inner feeling directly (works for both text & voice turns, 0 extra LLM call!)
+            c_name = speaker_name if not is_group else str(self.mem.ensure_chat(chat_id, True).get("name") or chat_id[:12])
+            if not is_group and turn_feeling:
+                bot_said_parts: list[str] = []
+                v_tr = str(flags.get("voice_transcript") or "").strip()
+                if v_tr:
+                    bot_said_parts.append(f"[语音] {v_tr}")
+                if bubbles:
+                    bot_said_parts.extend(bubbles)
+                if not bot_said_parts and collected_attachments:
+                    bot_said_parts.append(f"[照片:{collected_attachments[0].caption or '照片'}]")
+                if bot_said_parts:
+                    await self.mem.append_inner_thought(
+                        chat_id=chat_id,
+                        speaker_name=speaker_name,
+                        mood=turn_mood or "平静",
+                        warmth=turn_warmth if turn_warmth is not None else 70,
+                        thought=turn_feeling,
+                        user_said="；".join(t for t in batch_texts[-3:] if t.strip()),
+                        bot_said=" / ".join(bot_said_parts),
+                        kind="chat",
+                    )
             # Trigger FIFO spillover summary immediately once >= 6 messages slide out past the 12-turn active window!
             unsum_cnt = len(self.mem.get_unsummarized_messages(chat_id, limit=80))
             if unsum_cnt >= 18:
@@ -896,75 +1164,6 @@ class HumanAgentEngine:
                 cur_v = self._chat_versions.get(chat_id, 0)
                 asyncio.create_task(self._process_chat_turn(chat_id, is_group=is_group, target_version=cur_v))
 
-    async def _record_inner_thought(
-        self,
-        *,
-        chat_id: str,
-        speaker_id: str,
-        speaker_name: str,
-        user_said: str,
-        bot_said: str,
-    ) -> None:
-        """Background 0-latency first-person inner monologue recorder for transparent mind inspection."""
-        try:
-            pw = self.mem._find_person_wiki(speaker_name, speaker_id or chat_id) if hasattr(self.mem, "_find_person_wiki") else ""
-            pw_clean = re.sub(r"\n?##\s*心里好奇[^\n]*\n(?:(?!\n##\s).)*", "", pw, flags=re.S).strip() if pw else ""
-            recent_items = self.mem.get_recent_inner_thoughts(limit=12) if hasattr(self.mem, "get_recent_inner_thoughts") else []
-            peer_recent = [
-                f"- ({it.get('time', '')}) {str(it.get('thought', '')).strip()}"
-                for it in recent_items
-                if str(it.get("chat_id") or "") == str(chat_id) and str(it.get("thought") or "").strip()
-            ][-3:]
-            recent_thoughts_txt = "\n".join(peer_recent) if peer_recent else "（暂无）"
-            self_raw = ""
-            if hasattr(self.mem, "self_file") and self.mem.self_file.exists():
-                self_raw = self.mem._read_text_trim(self.mem.self_file, 160)
-            if not self_raw:
-                self_raw = (self.build_static_prefix() or "")[:180]
-            prompt = self.prompts.render(
-                "chat.inner_thought",
-                self_brief=self_raw.strip() or "（当事人本人）",
-                speaker_name=speaker_name or "对方",
-                person_brief=(pw_clean[:460] if pw_clean else "（初识好友）"),
-                recent_thoughts=recent_thoughts_txt,
-                user_said=user_said[:180],
-                bot_said=bot_said[:220],
-            )
-            if not prompt:
-                return
-            model_name = str(getattr(self.llm, "compiler_model_name", "") or self.llm.model_name).strip()
-            extra = {"reasoning_effort": "low"} if "gpt-" in model_name.lower() else None
-            kwargs: dict[str, Any] = {
-                "model": model_name,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.75,
-                "max_tokens": 1200,
-            }
-            if extra:
-                kwargs["extra_body"] = extra
-            resp = await asyncio.wait_for(
-                self.llm.client.chat.completions.create(**kwargs),
-                timeout=25.0,
-            )
-            raw = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
-            if not raw:
-                return
-            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
-            obj = json.loads(cleaned)
-            if isinstance(obj, dict) and obj.get("thought"):
-                await self.mem.append_inner_thought(
-                    chat_id=chat_id,
-                    speaker_name=speaker_name,
-                    mood=str(obj.get("mood") or "平静"),
-                    warmth=int(obj.get("warmth") or 60),
-                    thought=str(obj.get("thought") or ""),
-                    user_said=user_said,
-                    bot_said=bot_said,
-                    kind="chat",
-                )
-        except Exception as e:
-            logger.debug("[InnerThought] skipped: %r", e)
-
     async def record_event_thought(
         self,
         *,
@@ -980,21 +1179,19 @@ class HumanAgentEngine:
             parts: list[str] = []
             bg = (self.read_background() or "").strip()
             if bg:
-                parts.append(bg[:240])
+                parts.append(bg)
             now_md = self.mem.read_now().strip() if hasattr(self.mem, "read_now") else ""
             if now_md:
-                parts.append(now_md[:240])
-            today_sum = self.mem.read_today_summary().strip() if hasattr(self.mem, "read_today_summary") else ""
-            if today_sum:
-                parts.append(today_sum[-320:])
+                parts.append(now_md)
             self_context = "\n\n".join(parts) or "（普通日常）"
 
-            recent_items = self.mem.get_recent_inner_thoughts(limit=6) if hasattr(self.mem, "get_recent_inner_thoughts") else []
+            # Only compare against recent world_event thoughts (never bleed old chat drama into ambient world events!)
+            recent_items = self.mem.get_recent_inner_thoughts(limit=15) if hasattr(self.mem, "get_recent_inner_thoughts") else []
             recent_lines = [
                 f"- ({it.get('time', '')}) {str(it.get('thought', '')).strip()}"
-                for it in recent_items[-4:]
-                if str(it.get("thought") or "").strip()
-            ]
+                for it in recent_items
+                if str(it.get("kind") or "") == "world_event" and str(it.get("thought") or "").strip()
+            ][-4:]
             prompt = self.prompts.render(
                 "chat.event_inner_thought",
                 self_context=self_context,
@@ -1042,9 +1239,13 @@ class HumanAgentEngine:
             logger.debug("[EventInnerThought] skipped: %r", e)
         return None
 
-    @staticmethod
-    def _sample_reply_rhythm(batch_texts: list[str], *, is_group: bool = False) -> tuple[str, int]:
-        """Samples a natural human IM reply cadence to break robotic 3-sentence AI uniformity."""
+    _SUBSTANTIVE_CUE_RE = re.compile(
+        r"(怎么看|怎么办|选哪个|选什么|决定|商量|方案|价格|对比|为什么|觉得呢|靠谱|建议|打算|规划|认真|查一下|搜一下|算一下|模型|房租|工作|跳槽|主意|意见|想法|分析)"
+    )
+
+    @classmethod
+    def _sample_reply_rhythm(cls, batch_texts: list[str], *, is_group: bool = False) -> tuple[str, int]:
+        """Samples a natural human IM reply cadence while giving full room for substantive opinions/decisions."""
         joined = " ".join(t.strip() for t in (batch_texts or []) if t.strip())
         ulen = len(joined)
         r = random.random()
@@ -1054,19 +1255,17 @@ class HumanAgentEngine:
             if r < 0.90:
                 return "随手回 1~2 句简短大白话，不写比喻点评和收尾交代", 2
             return "轻快回 2 句自然口语，绝不凑三段论", 2
-        if ulen >= 45:
-            if r < 0.25:
-                return "只回 1 句直接到点上的短话（6~18 字），不铺垫不总结", 1
-            if r < 0.80:
-                return "随手回 1~2 句短话，有话直说，不写工整对比或售后交代", 2
-            return "自然聊 2~3 句口语碎话，随性松弛，绝不写总结收尾", 3
-        if r < 0.42:
+        if cls._SUBSTANTIVE_CUE_RE.search(joined) or ulen >= 60:
+            return "正在聊正事、做决定或交换观点：自然用 2~3 条口语把你的真实立场、依据和具体方案说透，有态度不敷衍，绝不敷衍甩回给对方", 3
+        if ulen >= 38:
+            if r < 0.65:
+                return "随手回 1~2 句有内容的大白话，直接亮出自己的想法，不写空洞套话", 2
+            return "自然聊 2~3 句口语，把想法说清楚，松弛但有主见", 3
+        if r < 0.35:
             return "只回 1 句很短的碎话（4~14 字），随手敲完就停，绝不补第二句或收尾交代", 1
         if r < 0.78:
             return "随手回 1~2 句短话（每句 6~18 字），有话直说，不写比喻点评和售后交代", 2
-        if r < 0.94:
-            return "轻快回 2 句自然碎话，像拿手机随手打字，绝不凑工整三段论", 2
-        return "稍微展开说 2~3 句自然口语，依然保持松弛随性，绝不写总结或复读日程", 3
+        return "自然展开说 2~3 句口语，松弛鲜活，可以顺口带出自己的小主意或新话题", 3
 
     async def _polish_speech_if_needed(
         self,
@@ -1080,8 +1279,8 @@ class HumanAgentEngine:
         """Stage-2 Think->Speak WeChat Realizer: compresses AI essays into natural short human IM bubbles."""
         draft_lines = [clean_speech(ln) for ln in (draft or "").splitlines() if clean_speech(ln)]
         cleaned_draft = "\n".join(draft_lines)
-        # Preserve fresh 1-2 line replies (<95 chars) verbatim so the main reasoning model speaks directly!
-        if len(draft_lines) <= 2 and len(cleaned_draft) < 95:
+        # Preserve fresh 1-3 line replies (<160 chars) verbatim so opinions, trade-offs & backbone are never sanded flat!
+        if len(draft_lines) <= 3 and len(cleaned_draft) < 160:
             return draft
         recent_user = "\n".join(f"- {t[:120]}" for t in (batch_texts or [])[-3:] if t.strip()) or "（无）"
         recent_bot = "\n".join(f"- {t[:100]}" for t in (recent_bot_msgs or [])[-6:] if t.strip()) or "（无）"
@@ -1156,6 +1355,238 @@ class HumanAgentEngine:
                 kind="text",
             )
             logger.info("[%s] Sent delayed afterthought: %s", chat_id[:12], txt[:60])
+
+    async def _run_background_task_and_callback(
+        self,
+        *,
+        chat_id: str,
+        is_group: bool,
+        speaker_id: str,
+        speaker_name: str,
+        goal: str,
+    ) -> None:
+        """Runs a multi-step research/browse task off the chat lock, then proactively reports back."""
+        cur_task = asyncio.current_task()
+        logger.info("[%s] Starting async background task: %s", chat_id[:12], goal[:100])
+        try:
+            env = {
+                "scope": "background",
+                "engine": self,
+                "channel": self.channel,
+                "memory": self.mem,
+                "llm": self.llm,
+                "voice_provider": self.voice_provider,
+                "chat_id": chat_id,
+                "is_group": is_group,
+                "speaker_id": speaker_id,
+                "speaker_name": speaker_name,
+            }
+            collected_attachments: list[Attachment] = []
+            flags: dict[str, Any] = {}
+            worker_tools = self._build_kernel_tools(
+                scope="background",
+                env=env,
+                collected_attachments=collected_attachments,
+                flags=flags,
+            )
+            worker_instr = self.prompts.render(
+                "background_task.worker_instructions",
+                self_name=self.self_display_name,
+                speaker_name=speaker_name,
+            )
+            worker_settings = ModelSettings(temperature=0.35, max_tokens=1600)
+            worker = Agent(
+                name="BackgroundWorker",
+                instructions=worker_instr,
+                model=self.llm.chat_model(),
+                model_settings=worker_settings,
+                tools=worker_tools,
+                mcp_servers=self._mcp_servers,
+            )
+
+            # Give BackgroundWorker recent chat context + recently mentioned/browsed URLs so it never loses the exact repo/link!
+            recent_for_bg = self.mem.get_short_messages(chat_id, limit=12)
+            recent_bg_txt = "\n".join(
+                f"[{m.get('time', '')}] {m.get('sender_name') or m.get('role', '')}: {m.get('text', '')}"
+                for m in recent_for_bg
+            )
+            url_set: list[str] = []
+            for m in reversed(self.mem.get_short_messages(chat_id, limit=40)):
+                for u in re.findall(r"https?://[^\s<>\"'（）()，。]+", str(m.get("text") or "")):
+                    if u not in url_set:
+                        url_set.append(u)
+            try:
+                raw_path = self.mem._raw_path_for(today_str())
+                if raw_path.exists():
+                    for raw_ln in reversed(raw_path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]):
+                        for u in re.findall(r"https?://[^\s<>\"'（）()，。\\]+", raw_ln):
+                            if "127.0.0.1" in u or "localhost" in u:
+                                continue
+                            if u not in url_set:
+                                url_set.append(u)
+                        if len(url_set) >= 8:
+                            break
+            except Exception:
+                pass
+            url_block = ("\n\n【近期聊天/浏览出现过的相关链接（优先直接打开对应真实链接）】\n" + "\n".join(f"- {u}" for u in url_set[:8])) if url_set else ""
+            worker_input = (
+                f"请认真完成以下查阅任务，并输出基于真实阅读结果的客观笔记：\n{goal}"
+                f"{url_block}"
+                f"\n\n【最近聊天上下文】\n{recent_bg_txt}"
+            )
+            findings = ""
+            try:
+                res = await Runner.run(worker, worker_input, max_turns=64)
+                findings = str(res.final_output or "").strip()
+            except Exception as e:
+                logger.warning("[%s] BackgroundWorker primary failed (%r), retrying fallback...", chat_id[:12], e)
+                try:
+                    fb_worker = Agent(
+                        name="BackgroundWorkerFallback",
+                        instructions=worker_instr,
+                        model=self.llm.chat_model(use_fallback=True),
+                        model_settings=worker_settings,
+                        tools=worker_tools,
+                        mcp_servers=self._mcp_servers,
+                    )
+                    res = await Runner.run(fb_worker, worker_input, max_turns=64)
+                    findings = str(res.final_output or "").strip()
+                except Exception as e2:
+                    logger.warning("[%s] BackgroundWorker fallback also failed (%r); sending graceful notice.", chat_id[:12], e2)
+                    findings = f"后台翻查时中途断掉了（原因：{type(e2).__name__}），没能把所有文件全汇总完，可以告诉我先重点看哪几个文件。"
+
+            if not findings:
+                findings = "刚才尝试打开查看，但暂时没读到有效正文内容。"
+
+            logger.info("[%s] Background task finished (%d chars), firing proactive callback...", chat_id[:12], len(findings))
+            await self.mem.append_raw_note("background_task", f"后台查阅({goal[:60]})：{findings[:360]}")
+
+            if not self.channel:
+                return
+
+            # Acquire chat lock only for the final proactive callback so we never collide with live replies
+            async with self._chat_lock(chat_id):
+                cb_env = dict(env, scope="chat")
+                live_ctx = await self.gather_contexts(cb_env)
+                mem_ctx = self.mem.build_memory_context(
+                    speaker_id=speaker_id,
+                    speaker_name=speaker_name,
+                    chat_id=chat_id,
+                    is_group=is_group,
+                    compact_for_chat=True,
+                )
+                bg_txt = self.build_static_prefix()
+                cb_short = self.mem.get_short_messages(chat_id, limit=12)
+                recent_lines = "\n".join(
+                    f"[{m.get('time', '')}] {m.get('sender_name') or m.get('role', '')}: {m.get('text', '')}"
+                    for m in cb_short
+                )
+                cb_instr = self.prompts.render(
+                    "background_task.callback_instructions",
+                    bg_txt=bg_txt,
+                    live_ctx=live_ctx,
+                    mem_ctx=mem_ctx,
+                    goal=goal,
+                    findings=findings[:2000],
+                    speaker_name=speaker_name,
+                )
+                cb_input = f"【最近聊天记录】\n{recent_lines}\n\n现在后台已经看完了，请主动发 1~3 条自然微信消息把真实看到的跟「{speaker_name}」说一下："
+                cb_settings = ModelSettings(temperature=0.72, top_p=0.86, max_tokens=900)
+                cb_agent = Agent(
+                    name="BackgroundCallbackResponder",
+                    instructions=cb_instr,
+                    model=self.llm.chat_model(),
+                    model_settings=cb_settings,
+                    tools=[],
+                    output_type=ChatTurnOutput,
+                )
+                cb_feeling, cb_mood, cb_warmth = "", "", None
+                try:
+                    cb_res = await Runner.run(cb_agent, cb_input, max_turns=2)
+                    raw_cb, cb_feeling, cb_mood, cb_warmth = _unpack_turn_output(cb_res.final_output)
+                except Exception as e:
+                    logger.warning("[%s] BackgroundCallback primary failed (%r), retrying fallback...", chat_id[:12], e)
+                    fb_cb = Agent(
+                        name="BackgroundCallbackFallback",
+                        instructions=cb_instr,
+                        model=self.llm.chat_model(use_fallback=True),
+                        model_settings=cb_settings,
+                        tools=[],
+                        output_type=ChatTurnOutput,
+                    )
+                    cb_res = await Runner.run(fb_cb, cb_input, max_turns=2)
+                    raw_cb, cb_feeling, cb_mood, cb_warmth = _unpack_turn_output(cb_res.final_output)
+
+                reply = clean_speech(raw_cb)
+                if not reply or "[SILENT]" in reply.upper():
+                    return
+                if self.speech_check:
+                    recent_bot_msgs = [
+                        str(m.get("text") or "")
+                        for m in cb_short
+                        if m.get("role") == "assistant" and str(m.get("text") or "").strip()
+                    ][-6:]
+                    reply = await self._polish_speech_if_needed(
+                        reply,
+                        [f"[后台看完回调] {goal[:80]}"],
+                        recent_bot_msgs,
+                        rhythm_hint="刚看完来主动跟对方聊，自然拆成 1~3 条松弛口语短句",
+                        max_lines=3,
+                    )
+                bubbles = split_bubbles(reply)[:3]
+                sent_bubbles: list[str] = []
+                for idx, b in enumerate(bubbles):
+                    if idx > 0:
+                        await asyncio.sleep(random.uniform(0.6, 1.5))
+                    if await self.channel.send_text(chat_id, b):
+                        sent_bubbles.append(b)
+                        await self.mem.append_message(
+                            chat_id=chat_id,
+                            is_group=is_group,
+                            role="assistant",
+                            sender_id="__self__",
+                            sender_name=self.self_display_name,
+                            text=b,
+                            kind="text",
+                            proactive=True,
+                        )
+                for att in collected_attachments:
+                    if att.kind == "image" and att.data_b64:
+                        await asyncio.sleep(random.uniform(0.5, 1.0))
+                        if await self.channel.send_image(chat_id, att.data_b64):
+                            self.mem.cache_image(chat_id, _shrink_data_url(att.data_b64))
+                            await self.mem.append_message(
+                                chat_id=chat_id,
+                                is_group=is_group,
+                                role="assistant",
+                                sender_id="__self__",
+                                sender_name=self.self_display_name,
+                                text=f"[发了照片:{att.caption or '网页截图'}]",
+                                kind="image",
+                                proactive=True,
+                            )
+
+                if not is_group and sent_bubbles and cb_feeling:
+                    await self.mem.append_inner_thought(
+                        chat_id=chat_id,
+                        speaker_name=speaker_name,
+                        mood=cb_mood or "平静",
+                        warmth=cb_warmth if cb_warmth is not None else 75,
+                        thought=cb_feeling,
+                        user_said=f"[后台看完主动汇报] {goal[:60]}",
+                        bot_said=" / ".join(sent_bubbles),
+                        kind="chat",
+                    )
+                c_name = speaker_name if not is_group else str(self.mem.ensure_chat(chat_id, True).get("name") or chat_id[:12])
+                self._schedule_delta_ingest(chat_id, chat_name=c_name, is_group=is_group)
+                logger.info("[%s] Proactive background callback sent (%d bubbles).", chat_id[:12], len(sent_bubbles))
+        except asyncio.CancelledError:
+            logger.info("[%s] Background task cancelled.", chat_id[:12])
+        except Exception as e:
+            logger.error("[%s] Background task callback failed: %r", chat_id[:12], e, exc_info=True)
+        finally:
+            if self._bg_tasks.get(chat_id) is cur_task:
+                self._bg_tasks.pop(chat_id, None)
 
     def _schedule_delta_ingest(self, chat_id: str, *, chat_name: str, is_group: bool) -> None:
         old = self._delta_tasks.get(chat_id)

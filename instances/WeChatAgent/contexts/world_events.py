@@ -38,6 +38,121 @@ MAJOR_EVENT_LABELS: dict[str, str] = {
     "health": "明显生病/看医生/体检",
 }
 
+# Structural Chinese function/location words & permanent persona anchors excluded from dynamic motif cooldowns.
+_DEDUP_PARTICLES = set("的了着在是和与被把给到就也都很更再又才还那这你我他她它们吧呢呀啊嘛哦嗯哈个只把张条杯碗袋块片句件次下上里外前后左右中")
+_DEDUP_STOP_WORDS: set[str] = {
+    "杭州", "西湖", "公司", "工位", "办公", "茶水", "小区", "楼下", "楼道", "门口", "窗外", "窗边",
+    "家里", "客厅", "沙发", "阳台", "厨房", "桌面", "桌边", "桌上", "手里", "手边", "旁边", "对面",
+    "路边", "街头", "巷口", "地铁", "公交", "微信", "手机", "屏幕", "消息", "通知", "语音", "电话",
+    "群里", "同事", "邻座", "隔壁", "物业", "大叔", "阿姨", "老板", "师傅", "外卖", "快递", "汤圆",
+    "老妈", "妈妈", "思琪", "林周", "今天", "明天", "昨天", "今晚", "明早", "早上", "上午", "中午",
+    "下午", "傍晚", "晚上", "深夜", "刚才", "此刻", "现在", "最近", "平时", "偶尔", "突然", "正好",
+    "刚好", "顺手", "顺路", "一边", "一下", "一点", "一阵", "半天", "结果", "发现", "听到", "看到",
+    "收到", "传来", "发出", "过来", "出来", "进去", "起来", "下去", "回来", "过去", "准备", "开始",
+    "已经", "没有", "不是", "还是", "不过", "但是", "因为", "所以", "然后", "觉得", "知道", "时候",
+    "东西", "声音", "天气", "工作", "生活", "日常", "下班", "上班", "回家", "出门", "吃饭", "午饭",
+    "晚饭", "早饭", "睡觉", "朋友", "好友", "大家", "自己", "别人", "人家", "什么", "怎么", "哪里",
+    "有点", "有些", "一直", "还是", "差点", "几乎", "居然", "竟然", "居然", "原来", "好像", "似乎",
+}
+
+
+_STOP_RE = re.compile("|".join(sorted((re.escape(w) for w in _DEDUP_STOP_WORDS), key=len, reverse=True)))
+
+
+def _extract_content_terms(text: str, *, min_n: int = 2, max_n: int = 3) -> set[str]:
+    """Extracts generic Chinese content n-grams (zero hardcoded topic/food lists) for dynamic deduplication."""
+    if not text:
+        return set()
+    cleaned = _STOP_RE.sub(" ", text)
+    terms: set[str] = set()
+    for seg in re.findall(r"[\u4e00-\u9fff]+", cleaned):
+        L = len(seg)
+        for n in range(min_n, max_n + 1):
+            if L < n:
+                continue
+            for i in range(L - n + 1):
+                g = seg[i : i + n]
+                if g in _DEDUP_STOP_WORDS:
+                    continue
+                if any(c in _DEDUP_PARTICLES for c in g):
+                    continue
+                terms.add(g)
+    return terms
+
+
+def _char_bigrams(text: str) -> set[str]:
+    cleaned = "".join(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]+", text or ""))
+    if len(cleaned) < 2:
+        return set()
+    return {cleaned[i : i + 2] for i in range(len(cleaned) - 1)}
+
+
+def _compute_blocked_motifs(
+    recent_evts: list[dict[str, Any]],
+    today_evts: list[dict[str, Any]],
+    *,
+    max_motifs: int = 14,
+) -> list[str]:
+    """Dynamically detects ANY repeating prop/food/topic across recent events so echo-loops self-break."""
+    df: dict[str, int] = {}
+    for e in recent_evts:
+        s = str(e.get("summary") or "")
+        for t in _extract_content_terms(s, min_n=2, max_n=3):
+            df[t] = df.get(t, 0) + 1
+
+    # Also catch any 2-3 char concrete motif appearing >=2 times in recent events OR >=2 times in today's summaries
+    hot: list[tuple[int, int, str]] = []
+    for term, cnt in df.items():
+        if cnt >= 2:
+            hot.append((cnt, -len(term), term))
+
+    # Collapse redundant superstrings (e.g. if both '红薯' and '烤红薯' triggered, keep '红薯' so all variants are blocked)
+    hot.sort(reverse=True)
+    chosen: list[str] = []
+    for _, _, term in hot:
+        if any((existing in term) for existing in chosen):
+            continue
+        # If new shorter term covers already-chosen longer terms, replace them with the shorter root
+        chosen = [c for c in chosen if term not in c]
+        chosen.append(term)
+        if len(chosen) >= max_motifs:
+            break
+    return chosen
+
+
+def _check_duplicate_event(
+    summary: str,
+    recent_evts: list[dict[str, Any]],
+    today_evts: list[dict[str, Any]],
+    blocked_motifs: list[str],
+) -> tuple[bool, str]:
+    """Programmatic dedup gate: blocks repeated motifs, same-day prop echo-loops, and near-duplicate events."""
+    for m in blocked_motifs:
+        if m in summary:
+            return True, f"命中自动冷却词「{m}」"
+
+    cand_bg = _char_bigrams(summary)
+    if cand_bg:
+        for e in recent_evts[-12:]:
+            prev_s = str(e.get("summary") or "")
+            prev_bg = _char_bigrams(prev_s)
+            if not prev_bg:
+                continue
+            jacc = len(cand_bg & prev_bg) / max(1, len(cand_bg | prev_bg))
+            if jacc >= 0.25:
+                return True, f"与近期事件高度雷同(sim={jacc:.2f}): {prev_s[:24]}"
+
+    cand_3 = _extract_content_terms(summary, min_n=3, max_n=3)
+    if cand_3:
+        for e in today_evts[-4:]:
+            prev_3 = _extract_content_terms(str(e.get("summary") or ""), min_n=3, max_n=3)
+            overlap = cand_3 & prev_3
+            if overlap:
+                hit = sorted(overlap, key=len, reverse=True)[0]
+                return True, f"与今日刚发生事件道具/题材接龙「{hit}」"
+
+    return False, ""
+
 
 class WorldEventsContext:
     """ContextProtocol plugin simulating an open-world daily life with 1h regular & 15m scene cadence."""
@@ -372,12 +487,25 @@ class WorldEventsContext:
             # Feed full rich persona backstory (city, college, rent, noise, old friends, hobbies) to the director!
             bg_snip = (engine.read_background() if engine and hasattr(engine, "read_background") else "")[:1800]
 
-            recent_evts = self._load_recent_events(days=3, limit=14)
+            recent_evts = self._load_recent_events(days=3, limit=18)
+            today_evts = self._today_events()
             recent_lines = (
-                "\n".join(f"- [{e.get('date')} {e.get('time')}] ({e.get('category', 'life')}) {e.get('summary')}" for e in recent_evts)
+                "\n".join(f"- [{e.get('date')} {e.get('time')}] ({e.get('category', 'life')}) {e.get('summary')}" for e in recent_evts[-14:])
                 if recent_evts
                 else "（暂无）"
             )
+            blocked_motifs = _compute_blocked_motifs(recent_evts, today_evts)
+            dedup_parts: list[str] = []
+            if blocked_motifs:
+                dedup_parts.append(
+                    "【系统自动去重冷却词（近3天已反复出现，本次严禁再提任何包含这些词的物品/食物/道具/梗，违者直接打回重写）】\n"
+                    + "、".join(blocked_motifs)
+                )
+            recent_cats = [str(e.get("category") or "") for e in today_evts[-2:] if e.get("category")]
+            if len(recent_cats) == 2 and recent_cats[0] == recent_cats[1]:
+                dedup_parts.append(f"【题材轮换】最近连续 2 条都是 `{recent_cats[0]}` 类，本次优先换完全不同的生活维度！")
+            dedup_block = ("\n\n" + "\n".join(dedup_parts)) if dedup_parts else ""
+
             active_arcs = list(self._state.get("active_arcs") or [])
             arcs_summary = (
                 "\n".join(f"- {a.get('title')}（已进行 {len(a.get('steps') or [])} 步）：{(a.get('steps') or [''])[-1]}" for a in active_arcs)
@@ -397,6 +525,7 @@ class WorldEventsContext:
                     today_sum=today_sum or "（暂无）",
                     recent_chat=recent_chat or "（暂无）",
                     recent_lines=recent_lines,
+                    dedup_block=dedup_block,
                 )
             elif chosen_mode == "arc_advance" and target_arc is not None:
                 steps_txt = "\n".join(f"  {i + 1}. {s}" for i, s in enumerate(target_arc.get("steps") or []))
@@ -433,10 +562,10 @@ class WorldEventsContext:
                     arcs_summary=arcs_summary,
                     major_status=self._major_cooldown_summary(),
                     recent_lines=recent_lines,
+                    dedup_block=dedup_block,
                     can_start_arc="可以" if can_start_arc else f"当前已有 {len(active_arcs)} 条进行中的支线，本次请设 start_arc=false",
                 )
 
-            raw = ""
             models_to_try: list[str] = []
             for m in (
                 getattr(llm, "compiler_model_name", ""),
@@ -446,43 +575,78 @@ class WorldEventsContext:
                 m_s = str(m or "").strip()
                 if m_s and m_s not in models_to_try:
                     models_to_try.append(m_s)
-            for m_name in models_to_try:
-                try:
-                    extra = llm.extra_body("low") if hasattr(llm, "extra_body") and m_name == getattr(llm, "model_name", "") else None
-                    kwargs: dict[str, Any] = {
-                        "model": m_name,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.88,
-                        "top_p": 0.90,
-                        "max_tokens": 2048,
-                    }
-                    if extra:
-                        kwargs["extra_body"] = extra
-                    resp = await asyncio.wait_for(llm.client.chat.completions.create(**kwargs), timeout=28.0)
-                    raw = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
-                    if raw:
-                        break
-                    logger.warning("WorldEventsContext LLM roll (%s, model=%s) returned empty content", chosen_mode, m_name)
-                except Exception as e:
-                    logger.warning("WorldEventsContext LLM roll (%s, model=%s) failed: %r", chosen_mode, m_name, e)
-            if not raw:
-                return None
 
-            raw_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
             category = "scene" if chosen_mode == "scene" else (str(target_arc.get("category") or "life") if target_arc else "life")
             summary = ""
             obj: dict[str, Any] = {}
-            try:
-                parsed = json.loads(raw_clean)
-                if isinstance(parsed, dict):
-                    obj = parsed
-                    category = str(obj.get("category") or category).strip()[:16]
-                    summary = clean_speech(str(obj.get("summary") or ""))
-            except Exception:
-                m = re.search(r'"summary"\s*:\s*"([^"]+)"', raw_clean)
-                summary = clean_speech(m.group(1) if m else raw_clean)
+            max_dedup_attempts = 1 if chosen_mode == "arc_advance" else 3
+            retry_feedback = ""
+
+            for attempt in range(max_dedup_attempts):
+                cur_prompt = prompt if not retry_feedback else f"{prompt}\n\n【去重打回重写指令】\n{retry_feedback}"
+                raw = ""
+                for m_name in models_to_try:
+                    try:
+                        extra = llm.extra_body("low") if hasattr(llm, "extra_body") and m_name == getattr(llm, "model_name", "") else None
+                        kwargs: dict[str, Any] = {
+                            "model": m_name,
+                            "messages": [{"role": "user", "content": cur_prompt}],
+                            "temperature": min(1.0, 0.88 + attempt * 0.05),
+                            "top_p": 0.90,
+                            "max_tokens": 2048,
+                        }
+                        if extra:
+                            kwargs["extra_body"] = extra
+                        resp = await asyncio.wait_for(llm.client.chat.completions.create(**kwargs), timeout=28.0)
+                        raw = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
+                        if raw:
+                            break
+                        logger.warning("WorldEventsContext LLM roll (%s, model=%s) returned empty content", chosen_mode, m_name)
+                    except Exception as e:
+                        logger.warning("WorldEventsContext LLM roll (%s, model=%s) failed: %r", chosen_mode, m_name, e)
+                if not raw:
+                    return None
+
+                raw_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+                cand_cat = "scene" if chosen_mode == "scene" else (str(target_arc.get("category") or "life") if target_arc else "life")
+                cand_summary = ""
+                cand_obj: dict[str, Any] = {}
+                try:
+                    parsed = json.loads(raw_clean)
+                    if isinstance(parsed, dict):
+                        cand_obj = parsed
+                        cand_cat = str(cand_obj.get("category") or cand_cat).strip()[:16]
+                        cand_summary = clean_speech(str(cand_obj.get("summary") or ""))
+                except Exception:
+                    m = re.search(r'"summary"\s*:\s*"([^"]+)"', raw_clean)
+                    cand_summary = clean_speech(m.group(1) if m else raw_clean)
+
+                if not cand_summary or len(cand_summary) < 8:
+                    continue
+
+                if chosen_mode != "arc_advance":
+                    is_dup, dup_reason = _check_duplicate_event(cand_summary, recent_evts, today_evts, blocked_motifs)
+                    if is_dup:
+                        logger.warning(
+                            "[WorldEvent][DEDUP] rejected attempt %d/%d (%s): %s",
+                            attempt + 1,
+                            max_dedup_attempts,
+                            dup_reason,
+                            cand_summary[:60],
+                        )
+                        retry_feedback = (
+                            f"上一次草稿「{cand_summary[:50]}」因【{dup_reason}】被系统自动去重拦截。"
+                            f"严禁继续围绕同一物品/食物/梗接龙，请彻底换一个完全无关的全新生活维度重新生成！"
+                        )
+                        continue
+
+                category = cand_cat
+                summary = cand_summary
+                obj = cand_obj
+                break
 
             if not summary or len(summary) < 8:
+                logger.warning("[WorldEvent][DEDUP] all %d attempts rejected or empty; skipping this roll", max_dedup_attempts)
                 return None
 
             dt = now_dt()
@@ -649,15 +813,6 @@ class WorldEventsContext:
             evt = await self.roll_event_now(env, force=False, mode="auto")
             if evt:
                 await self._react_to_unseen_events(env)
-            # When a fresh world event occurs while awake, gently pull next idle wake closer (1~3m)
-            # so she can organically decide whether to share it with a friend or post a Moment!
-            if evt and hasattr(mem, "get_next_wake_ts") and hasattr(mem, "save_meta"):
-                nw = float(mem.get_next_wake_ts() or 0.0)
-                soon = time.time() + random.uniform(75.0, 165.0)
-                if nw > soon + 120.0:
-                    mem._meta["next_wake_ts"] = soon
-                    await mem.save_meta()
-                    logger.info("Fresh world event pulled next idle wake to ~%s", time.strftime("%H:%M", time.localtime(soon)))
         except Exception as e:
             logger.debug("Background world event tick skipped: %r", e)
         finally:

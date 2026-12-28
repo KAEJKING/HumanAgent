@@ -555,11 +555,43 @@ class MemorySystem:
         txt = self.today_summary_path.read_text(encoding="utf-8").strip()
         if not txt:
             return ""
-        # Auto-expire at midnight when date header no longer matches today
+        # Keep yesterday's summary alive during late-night hours (00:00~05:59) so crossing midnight never causes instant amnesia
+        dt = now_dt()
+        td = dt.strftime("%Y-%m-%d")
+        yd = (dt - timedelta(days=1)).strftime("%Y-%m-%d")
         m = re.search(r"日期[:：]\s*(\d{4}-\d{2}-\d{2})", txt)
-        if m and m.group(1) != today_str():
+        if m and m.group(1) != td:
+            if not (dt.hour < 6 and m.group(1) == yd):
+                return ""
+        return txt
+
+    def read_yesterday_brief(self) -> str:
+        """Reads yesterday's full `## 今日摘要` from timeline/YYYY/MM/DD.md without mid-sentence truncation."""
+        yd = now_dt() - timedelta(days=1)
+        tp = self.timeline_dir / yd.strftime("%Y") / yd.strftime("%m") / f"{yd.strftime('%d')}.md"
+        if not tp.exists():
             return ""
-        return txt[:800]
+        try:
+            raw = tp.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"^##\s*今日摘要\s*\n+(.+?)(?=\n##\s|\Z)", raw, flags=re.M | re.S)
+            brief = re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
+            if not brief:
+                return ""
+            return f"（{yd.strftime('%m-%d')} 昨日主线）{brief}"
+        except Exception:
+            return ""
+
+    @staticmethod
+    def natural_morning_wake(dt: datetime) -> datetime:
+        """Pick a natural varied morning wake time (08:15~10:25) instead of a robotic fixed minute."""
+        import random
+
+        mins_of_day = random.randint(8 * 60 + 15, 10 * 60 + 25)
+        h, m = divmod(mins_of_day, 60)
+        cand = dt.replace(hour=h, minute=m, second=random.randint(0, 59), microsecond=0)
+        if dt.hour >= 7:
+            cand += timedelta(days=1)
+        return cand
 
     async def update_now(
         self,
@@ -578,7 +610,8 @@ class MemorySystem:
         old_done = ""
         m_done = re.search(r"^今天已做完：(.*)$", old, flags=re.M)
         m_date = re.search(r"^更新时间：(\d{4}-\d{2}-\d{2})", old, flags=re.M)
-        if m_done and m_date and m_date.group(1) == dt.strftime("%Y-%m-%d"):
+        yd_str = (dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        if m_done and m_date and (m_date.group(1) == dt.strftime("%Y-%m-%d") or (dt.hour < 5 and m_date.group(1) == yd_str)):
             old_done = m_done.group(1).strip()
             if old_done in ("暂无", "无"):
                 old_done = ""
@@ -588,23 +621,25 @@ class MemorySystem:
             done_parts.append(done_append.strip()[:80])
         done_str = "；".join(done_parts[-6:]) if done_parts else "暂无"
 
-        # Compute next wake time: thin guardrail 15..120 min daytime; sleep until ~08:05 next morning
+        # Compute next wake time: thin guardrail 15..120 min daytime; sleep duration or varied morning wake at night
         # Guardrail: prevent premature full-night sleep loops before 22:30
         is_late_enough_to_sleep = (dt.hour >= 23) or (dt.hour == 22 and dt.minute >= 30) or (dt.hour < 7)
         if going_to_sleep and not is_late_enough_to_sleep:
             going_to_sleep = False
         if going_to_sleep or (1 <= dt.hour < 7):
-            next_dt = dt.replace(hour=8, minute=5, second=0, microsecond=0)
-            if dt.hour >= 8:
-                next_dt += timedelta(days=1)
+            req_mins = int(next_check_minutes or 0)
+            if going_to_sleep and 300 <= req_mins <= 780:
+                next_dt = dt + timedelta(minutes=req_mins)
+            else:
+                next_dt = self.natural_morning_wake(dt)
             next_wake_ts = next_dt.timestamp()
             wake_label = next_dt.strftime("%m-%d %H:%M（睡醒后）")
         else:
             mins = max(15, min(120, int(next_check_minutes or 40)))
             next_dt = dt + timedelta(minutes=mins)
-            # If next wake crosses into deep night (01:00-07:30), sleep until morning
+            # If next wake crosses into deep night (01:00-07:00), pick natural morning wake
             if 1 <= next_dt.hour < 7:
-                next_dt = next_dt.replace(hour=8, minute=5, second=0, microsecond=0)
+                next_dt = self.natural_morning_wake(next_dt)
                 wake_label = next_dt.strftime("%m-%d %H:%M（睡醒后）")
             else:
                 wake_label = next_dt.strftime("%H:%M")
@@ -855,12 +890,12 @@ class MemorySystem:
     # ── Hot-Read Context Assembly (Always fresh from local Markdown files!) ──
 
     @staticmethod
-    def _read_text_trim(path: Path, max_chars: int = 1600) -> str:
+    def _read_text_trim(path: Path, max_chars: int = 0) -> str:
         if not path.exists():
             return ""
         try:
             txt = path.read_text(encoding="utf-8").strip()
-            return txt[:max_chars]
+            return txt[:max_chars] if max_chars > 0 else txt
         except Exception:
             return ""
 
@@ -925,7 +960,7 @@ class MemorySystem:
         chat_id: str,
         *,
         limit: int = 24,
-        max_chars: int = 2600,
+        max_chars: int = 0,
         before_ts: float = 0.0,
     ) -> str:
         items = self.get_chat_summaries(chat_id, limit=limit + 4 if before_ts > 0 else limit)
@@ -945,7 +980,7 @@ class MemorySystem:
         if not lines:
             return ""
         joined = "\n".join(lines)
-        if len(joined) <= max_chars:
+        if max_chars <= 0 or len(joined) <= max_chars:
             return joined
         # Preserve earliest anchor summaries + most recent summaries so early facts (job, first meet) are never dropped!
         head_budget = max_chars // 3
@@ -989,7 +1024,203 @@ class MemorySystem:
         base_nm = _safe_filename(speaker_name or speaker_id or "unknown")
         return self.people_dir / f"{base_nm}.md"
 
-    def _match_wiki_in_dir(self, directory: Path, names: list[str], *, max_chars: int = 1200) -> str:
+    def resolve_person_facts_path(self, speaker_name: str, speaker_id: str = "") -> Path:
+        """Resolves the immutable-by-default structured facts JSON alongside the person's Markdown card."""
+        card_p = self.resolve_person_wiki_path(speaker_name, speaker_id)
+        return card_p.with_suffix(".facts.json")
+
+    _UNKNOWN_FACT_RE = re.compile(
+        r"^(?:未知|未确认|不清楚|暂无|待确认|不明|不确定|无|没有|未提及|未说明|暂未确认|n/a|unknown|none)$",
+        flags=re.I,
+    )
+    _LOCKED_FACT_KEYS: frozenset[str] = frozenset({"性别", "姓氏", "姓名", "生日", "老家", "籍贯"})
+
+    def load_person_facts(self, speaker_name: str, speaker_id: str = "") -> dict[str, Any]:
+        fp = self.resolve_person_facts_path(speaker_name, speaker_id)
+        if fp.exists():
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    data.setdefault("locked_facts", {})
+                    data.setdefault("known_facts", {})
+                    return data
+            except Exception:
+                pass
+        return {
+            "name": speaker_name or speaker_id or "unknown",
+            "updated_at": "",
+            "locked_facts": {},
+            "known_facts": {},
+        }
+
+    def merge_person_facts(
+        self,
+        speaker_name: str,
+        speaker_id: str = "",
+        *,
+        locked_updates: dict[str, str] | None = None,
+        known_updates: dict[str, str] | None = None,
+        explicit_corrections: set[str] | list[str] | None = None,
+        evict_keys: set[str] | list[str] | None = None,
+        max_known: int = 15,
+        date_str: str = "",
+    ) -> tuple[dict[str, Any], bool]:
+        """Incrementally upserts compact core person facts with locked-fact protection and a hard cap on `known_facts`.
+
+        - Rejects empty / '未知' / '未确认' placeholder values so known facts are never degraded.
+        - `locked_facts` (gender, surname, name, birthday, hometown) cannot be overwritten once set
+          unless the key is explicitly listed in `explicit_corrections`.
+        - `known_facts` is capped at `max_known` (default 15): supports explicit `evict_keys` and
+          automatically trims the oldest entries if total exceeds `max_known`.
+        """
+        data = self.load_person_facts(speaker_name, speaker_id)
+        locked = dict(data.get("locked_facts") or {})
+        known = dict(data.get("known_facts") or {})
+        corr = {str(k).strip() for k in (explicit_corrections or []) if str(k).strip()}
+        evict = {str(k).strip() for k in (evict_keys or []) if str(k).strip()}
+        ds = (date_str or today_str()).strip()
+        changed = False
+
+        for ek in evict:
+            if ek in known:
+                known.pop(ek, None)
+                changed = True
+
+        def _is_valid_val(v: str) -> bool:
+            s = (v or "").strip()
+            if not s or len(s) > 120:
+                return False
+            if self._UNKNOWN_FACT_RE.match(s):
+                return False
+            if any(bad in s for bad in ("未确认", "暂未确认", "仍未确认", "尚未确认")):
+                return False
+            return True
+
+        for k, raw_v in (locked_updates or {}).items():
+            key = str(k or "").strip()[:20]
+            val = str(raw_v or "").strip()[:120]
+            if not key or not _is_valid_val(val):
+                continue
+            cur = locked.get(key)
+            cur_val = str(cur.get("value") or "") if isinstance(cur, dict) else str(cur or "")
+            if cur_val and key not in corr:
+                continue  # Locked identity fact is immutable without explicit user correction
+            if val != cur_val:
+                locked[key] = {"value": val, "since": ds}
+                changed = True
+
+        for k, raw_v in (known_updates or {}).items():
+            key = str(k or "").strip()[:24]
+            val = str(raw_v or "").strip()[:120]
+            if not key or not _is_valid_val(val):
+                continue
+            # Auto-route core identity keys into locked_facts even if caller placed them in known_updates
+            if key in self._LOCKED_FACT_KEYS:
+                cur = locked.get(key)
+                cur_val = str(cur.get("value") or "") if isinstance(cur, dict) else str(cur or "")
+                if cur_val and key not in corr:
+                    continue
+                if val != cur_val:
+                    locked[key] = {"value": val, "since": ds}
+                    changed = True
+                continue
+            cur = known.get(key)
+            cur_val = str(cur.get("value") or "") if isinstance(cur, dict) else str(cur or "")
+            if val != cur_val:
+                known[key] = {"value": val, "since": ds}
+                changed = True
+
+        if max_known > 0 and len(known) > max_known:
+            protected = {str(k or "").strip()[:24] for k in (known_updates or {}) if str(k or "").strip()}
+            candidates = sorted(
+                ((k, (v.get("since") if isinstance(v, dict) else "") or "", idx) for idx, (k, v) in enumerate(known.items())),
+                key=lambda item: (item[0] in protected, item[1], item[2]),
+            )
+            for k, _, _ in candidates:
+                if len(known) <= max_known:
+                    break
+                known.pop(k, None)
+                changed = True
+
+        data["name"] = speaker_name or data.get("name") or speaker_id or "unknown"
+        data["locked_facts"] = locked
+        data["known_facts"] = known
+        if changed:
+            data["updated_at"] = now_dt().strftime("%Y-%m-%d %H:%M")
+            fp = self.resolve_person_facts_path(speaker_name, speaker_id)
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = fp.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(fp)
+        return data, changed
+
+    @staticmethod
+    def render_person_facts_md(facts: dict[str, Any]) -> str:
+        """Deterministically renders the immutable `## 已知客观基本盘` block from structured facts JSON."""
+        lines: list[str] = []
+        for bucket in (facts.get("locked_facts") or {}, facts.get("known_facts") or {}):
+            if not isinstance(bucket, dict):
+                continue
+            for k, entry in bucket.items():
+                if isinstance(entry, dict):
+                    val = str(entry.get("value") or "").strip()
+                    since = str(entry.get("since") or "").strip()
+                else:
+                    val = str(entry or "").strip()
+                    since = ""
+                if not val:
+                    continue
+                tag = f"（{since[5:]}）" if len(since) >= 10 else ""
+                lines.append(f"- **{k}**：{val}{tag}")
+        if not lines:
+            return ""
+        return "## 已知客观基本盘\n" + "\n".join(lines)
+
+    @staticmethod
+    def stitch_person_card(person_name: str, facts_md: str, subjective_md: str, old_card: str = "") -> str:
+        """Stitches deterministic `## 已知客观基本盘` on top of subjective card & preserves historical `## 关系脉络`."""
+        subj = (subjective_md or "").strip()
+        # Strip leading H1 and any LLM-emitted `## 已知客观基本盘` block so facts.json is always single source of truth
+        subj = re.sub(r"^#\s+[^\n]*\n*", "", subj, count=1).strip()
+        if facts_md:
+            subj = re.sub(r"^##\s*已知客观基本盘[^\n]*\n(?:(?!^##\s).)*", "", subj, flags=re.S | re.M).strip()
+            subj = re.sub(r"\n+##\s*已知客观基本盘[^\n]*\n(?:(?!\n##\s).)*", "\n\n", subj, flags=re.S).strip()
+
+        # Preserve any older dated lines in `## 关系脉络` from old_card that the LLM accidentally dropped
+        if old_card:
+            m_old = re.search(r"##\s*关系脉络[^\n]*\n((?:(?!^##\s).)*)", old_card, flags=re.S | re.M)
+            m_new = re.search(r"(##\s*关系脉络[^\n]*\n)((?:(?!^##\s).)*)", subj, flags=re.S | re.M)
+            if m_old and m_new:
+                old_dated: dict[str, str] = {}
+                for ln in m_old.group(1).splitlines():
+                    dm = re.match(r"^\s*[-*]\s*(\d{2}-\d{2})\s*[：:]\s*(.+)$", ln.strip())
+                    if dm:
+                        old_dated[dm.group(1)] = f"- {dm.group(1)}：{dm.group(2).strip()}"
+                new_lines: list[str] = []
+                seen_dates: set[str] = set()
+                for ln in m_new.group(2).splitlines():
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    dm = re.match(r"^\s*[-*]\s*(\d{2}-\d{2})\s*[：:]\s*(.+)$", s)
+                    if dm:
+                        seen_dates.add(dm.group(1))
+                        new_lines.append(f"- {dm.group(1)}：{dm.group(2).strip()}")
+                    else:
+                        new_lines.append(s)
+                missing = [v for d, v in sorted(old_dated.items()) if d not in seen_dates]
+                if missing:
+                    merged_block = "\n".join(missing + new_lines) + "\n\n"
+                    subj = subj[: m_new.start(2)] + merged_block + subj[m_new.end(2) :]
+
+        parts = [f"# {person_name}"]
+        if facts_md:
+            parts.append(facts_md.strip())
+        if subj:
+            parts.append(subj.strip())
+        return "\n\n".join(parts).strip() + "\n"
+
+    def _match_wiki_in_dir(self, directory: Path, names: list[str], *, max_chars: int = 0) -> str:
         if not directory.exists():
             return ""
         raw_names = [str(n or "").strip() for n in names if str(n or "").strip()]
@@ -1019,10 +1250,10 @@ class MemorySystem:
             if mapped:
                 names.append(str(mapped))
             names.append(speaker_id)
-        return self._match_wiki_in_dir(self.people_dir, names, max_chars=1400)
+        return self._match_wiki_in_dir(self.people_dir, names, max_chars=0)
 
     def _find_group_wiki(self, chat_id: str, chat_name: str) -> str:
-        return self._match_wiki_in_dir(self.groups_dir, [chat_name, chat_id], max_chars=1400)
+        return self._match_wiki_in_dir(self.groups_dir, [chat_name, chat_id], max_chars=0)
 
     @staticmethod
     def normalize_embedded_md(text: str, *, base_level: int = 3, strip_leading_h1: bool = True) -> str:
@@ -1120,19 +1351,23 @@ class MemorySystem:
         if media_txt:
             parts.append(f"## 今日照片记录\n{media_txt}")
 
-        self_txt = self._read_text_trim(self.wiki_dir / "self.md", 280 if compact_for_chat else 900)
+        self_txt = self._read_text_trim(self.wiki_dir / "self.md")
         self_norm = self.normalize_embedded_md(self_txt, base_level=3)
         if self_norm:
             parts.append(f"## 近期想法（self.md）\n{self_norm}")
 
-        glob_txt = self._read_text_trim(self.wiki_dir / "global.md", 240 if compact_for_chat else 700)
+        glob_txt = self._read_text_trim(self.wiki_dir / "global.md")
         glob_norm = self.normalize_embedded_md(glob_txt, base_level=3)
         if glob_norm and "暂无特别约定" not in glob_norm:
             parts.append(f"## 备忘与约定（global.md）\n{glob_norm}")
 
+        yd_brief = self.read_yesterday_brief()
+        if yd_brief:
+            parts.append(f"## 昨日主线速览\n- {yd_brief}")
+
         if not compact_for_chat:
             # Timeline awareness for idle/compiler/diary; active chat uses recall_memory + BM25 pre-recall on demand
-            mo_idx = self._read_text_trim(self.timeline_dir / dt.strftime("%Y") / dt.strftime("%m") / "INDEX.md", 600)
+            mo_idx = self._read_text_trim(self.timeline_dir / dt.strftime("%Y") / dt.strftime("%m") / "INDEX.md")
             mo_norm = self.normalize_embedded_md(mo_idx, base_level=3)
             if mo_norm and "暂无历史归档" not in mo_norm:
                 parts.append(f"## 近期记忆索引（可调 recall_memory 细查）\n{mo_norm}")
@@ -1150,7 +1385,7 @@ class MemorySystem:
                 for mwx, mnm in list(members.items())[:8]:
                     pw = self._find_person_wiki(str(mnm), str(mwx))
                     if pw:
-                        p_norm = self.normalize_embedded_md(pw[:450], base_level=4)
+                        p_norm = self.normalize_embedded_md(pw, base_level=4)
                         if p_norm:
                             m_profiles.append(f"### {mnm}\n{p_norm}")
                 if m_profiles:
@@ -1164,7 +1399,7 @@ class MemorySystem:
         if not compact_for_chat:
             has_extra_wiki = any(self.people_dir.glob("*.md")) or any(self.groups_dir.glob("*.md"))
             if has_extra_wiki:
-                w_idx = self._read_text_trim(self.wiki_dir / "index.md", 700)
+                w_idx = self._read_text_trim(self.wiki_dir / "index.md")
                 w_norm = self.normalize_embedded_md(w_idx, base_level=3)
                 if w_norm:
                     parts.append(f"## 记忆目录（可调 recall_memory 查询）\n{w_norm}")

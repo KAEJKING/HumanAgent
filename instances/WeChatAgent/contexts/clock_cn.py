@@ -41,6 +41,25 @@ class ClockCnContext:
             if len(upcoming) >= 3:
                 break
         line = f"现在时间：{dt.strftime('%Y年%m月%d日 %H:%M')}（今天周{wk}/{day_kind}，明天周{tmr_wk}/{tmr_kind}）"
+        hm = dt.hour * 60 + dt.minute
+        if day_kind == "工作日":
+            if 7 * 60 + 30 <= hm < 8 * 60 + 30:
+                slot = "早起洗漱吃早饭，准备出门赶 9:30 上班"
+            elif 8 * 60 + 30 <= hm < 9 * 60 + 30:
+                slot = "上班通勤时段（9:30 到工位，注意别迟到）"
+            elif 9 * 60 + 30 <= hm < 12 * 60:
+                slot = "上午上班时段（已过 9:30，正常应在工位；若仍在路上说明迟到了）"
+            elif 12 * 60 <= hm < 13 * 60 + 30:
+                slot = "午饭午休时段"
+            elif 13 * 60 + 30 <= hm < 18 * 60 + 30:
+                slot = "下午上班时段（18:30 下班）"
+            elif 18 * 60 + 30 <= hm < 23 * 60 + 30:
+                slot = "下班后自由生活时段"
+            else:
+                slot = "深夜休息时段"
+        else:
+            slot = "周末自由作息时段" if 8 * 60 <= hm < 23 * 60 + 30 else "深夜休息时段"
+        line += f"；当下节奏：{slot}"
         if upcoming:
             line += "；近期节令：" + "、".join(upcoming)
         return line

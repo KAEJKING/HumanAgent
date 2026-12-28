@@ -21,6 +21,46 @@ from core.engine import clean_speech
 logger = logging.getLogger("wechat_agent.context.daily_meals")
 
 
+_MEAL_STOP_WORDS: set[str] = {
+    "热", "冰", "配", "搭", "加", "和", "与", "鲜", "小", "大", "清", "家常", "手工", "现做",
+    "例汤", "米饭", "白粥", "豆浆", "牛奶", "咖啡", "美式", "拿铁", "水果", "加餐", "饮品",
+}
+
+
+def _extract_dish_tokens(summary: str) -> set[str]:
+    """Extracts 2-4 char Chinese dish/ingredient tokens from a meal summary for generic anti-repetition."""
+    if not summary:
+        return set()
+    cleaned = re.sub(r"(?:早|午|晚|饮品/加餐)：", "｜", summary)
+    tokens: set[str] = set()
+    for chunk in re.split(r"[｜|、，,/\s配搭加和与]+", cleaned):
+        for seg in re.findall(r"[\u4e00-\u9fff]{2,}", chunk):
+            if seg not in _MEAL_STOP_WORDS:
+                tokens.add(seg)
+            # Also capture 2-char core ingredient/dish roots inside longer names (e.g., 烤红薯 -> 红薯, 烤玉米 -> 玉米)
+            if len(seg) >= 3:
+                for i in range(len(seg) - 1):
+                    sub = seg[i : i + 2]
+                    if sub not in _MEAL_STOP_WORDS:
+                        tokens.add(sub)
+    return tokens
+
+
+def _find_repeated_dishes(candidate_summary: str, recent_history: list[dict[str, str]]) -> list[str]:
+    prev_tokens: set[str] = set()
+    for h in recent_history[-5:]:
+        prev_tokens |= _extract_dish_tokens(str(h.get("summary") or ""))
+    cand_tokens = _extract_dish_tokens(candidate_summary)
+    overlaps = sorted(cand_tokens & prev_tokens, key=len, reverse=True)
+    # Collapse sub-matches covered by longer dish names
+    kept: list[str] = []
+    for tok in overlaps:
+        if any(tok in k for k in kept):
+            continue
+        kept.append(tok)
+    return kept[:8]
+
+
 class DailyMealStore:
     """Locks one AI-generated, weather- and variety-aware meal plan per day (7-day anti-repetition history)."""
 
@@ -103,36 +143,52 @@ class DailyMealStore:
             )
 
             breakfast = lunch = dinner = drink_snack = ""
-            try:
-                model_name = str(getattr(llm, "compiler_model_name", "") or llm.model_name).strip()
-                extra = {"reasoning_effort": "low"} if "gpt-" in model_name.lower() else None
-                kwargs: dict[str, Any] = {
-                    "model": model_name,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.9,
-                    "max_tokens": 1024,
-                }
-                if extra:
-                    kwargs["extra_body"] = extra
-                resp = await asyncio.wait_for(
-                    llm.client.chat.completions.create(**kwargs),
-                    timeout=30.0,
-                )
-                raw = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
-                raw_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
-                if raw_clean:
-                    try:
-                        obj = json.loads(raw_clean)
-                    except Exception:
-                        m = re.search(r"\{.*\}", raw_clean, flags=re.S)
-                        obj = json.loads(m.group(0)) if m else {}
-                    if isinstance(obj, dict):
-                        breakfast = clean_speech(str(obj.get("breakfast") or "")).strip("。.")[:28]
-                        lunch = clean_speech(str(obj.get("lunch") or "")).strip("。.")[:32]
-                        dinner = clean_speech(str(obj.get("dinner") or "")).strip("。.")[:32]
-                        drink_snack = clean_speech(str(obj.get("drink_snack") or "")).strip("。.")[:28]
-            except Exception as e:
-                logger.warning("Dynamic AI daily meal plan generation failed: %r", e)
+            retry_note = ""
+            for attempt in range(2):
+                cur_prompt = prompt if not retry_note else f"{prompt}\n\n【去重重写要求】\n{retry_note}"
+                cand_b = cand_l = cand_d = cand_s = ""
+                try:
+                    model_name = str(getattr(llm, "compiler_model_name", "") or llm.model_name).strip()
+                    extra = {"reasoning_effort": "low"} if "gpt-" in model_name.lower() else None
+                    kwargs: dict[str, Any] = {
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": cur_prompt}],
+                        "temperature": 0.9,
+                        "max_tokens": 1024,
+                    }
+                    if extra:
+                        kwargs["extra_body"] = extra
+                    resp = await asyncio.wait_for(
+                        llm.client.chat.completions.create(**kwargs),
+                        timeout=30.0,
+                    )
+                    raw = str((resp.choices[0].message.content or "") if resp.choices else "").strip()
+                    raw_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+                    if raw_clean:
+                        try:
+                            obj = json.loads(raw_clean)
+                        except Exception:
+                            m = re.search(r"\{.*\}", raw_clean, flags=re.S)
+                            obj = json.loads(m.group(0)) if m else {}
+                        if isinstance(obj, dict):
+                            cand_b = clean_speech(str(obj.get("breakfast") or "")).strip("。.")[:28]
+                            cand_l = clean_speech(str(obj.get("lunch") or "")).strip("。.")[:32]
+                            cand_d = clean_speech(str(obj.get("dinner") or "")).strip("。.")[:32]
+                            cand_s = clean_speech(str(obj.get("drink_snack") or "")).strip("。.")[:28]
+                except Exception as e:
+                    logger.warning("Dynamic AI daily meal plan generation failed: %r", e)
+
+                cand_summary = self._format_summary(cand_b, cand_l, cand_d, cand_s)
+                if not cand_summary or len(cand_summary) < 8:
+                    continue
+                breakfast, lunch, dinner, drink_snack = cand_b, cand_l, cand_d, cand_s
+                past_hist = [h for h in history if h.get("date") != td]
+                repeated = _find_repeated_dishes(cand_summary, past_hist)
+                if repeated and attempt == 0:
+                    logger.warning("[DailyMeals][DEDUP] repeated dishes %s; retrying once", repeated)
+                    retry_note = f"刚才生成的菜单与近5天撞菜了（重复项：{'、'.join(repeated)}），请全部换成近5天没吃过的全新菜品和饮品！"
+                    continue
+                break
 
             summary = self._format_summary(breakfast, lunch, dinner, drink_snack)
             if not summary or len(summary) < 8:

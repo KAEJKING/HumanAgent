@@ -27,8 +27,8 @@ logger = logging.getLogger("wechat_agent.context.wallet")
 # Fast pre-filter: only invoke LLM settlement check when an event (or reaction) mentions spending/dining/commute/income cues
 _FINANCE_CUES_RE = re.compile(
     r"(买|付|花|刷卡|扫码|结账|转账|转入|到账|发工资|报销|红包|退款|充值|交房租|房租|"
-    r"外卖|拿铁|咖啡|奶茶|果茶|姜枣茶|挂面|菜店|超市|便利店|早点|包子|打车|滴滴|地铁|出站|进站|公交|单车|高铁|车票|"
-    r"猫粮|罐头|猫砂|体检|烤红薯|栗子|面馆|饭馆|小馆|馆子|餐馆|盖浇饭|炒饭|拉面|米粉|饺子|馄饨|火锅|烧烤|上桌|堂食|"
+    r"外卖|拿铁|咖啡|奶茶|果茶|热饮|姜枣茶|挂面|菜店|超市|便利店|早点|包子|生煎|豆花|打车|滴滴|地铁|出站|进站|公交|单车|高铁|车票|通勤|到公司|下班|离开公司|"
+    r"猫粮|罐头|猫砂|体检|烤红薯|栗子|面馆|饭馆|小馆|馆子|餐馆|盖浇饭|烧鸭饭|炒饭|拉面|米粉|饺子|馄饨|火锅|烧烤|盒饭|便当|上桌|堂食|午饭|早饭|早餐|午餐|"
     r"点单|拼单|下单|满减|聚餐|门票|电影票|药店|理发|快递费|话费|水电|水果|零食|面包|蛋糕|元|块|￥|¥)"
 )
 
@@ -259,6 +259,19 @@ class WalletStore:
             logger.info("[Wallet][%s] %s¥%.2f (%s) %s -> ¥%.2f", account, sign, abs(delta), rec["category"], rec["title"], new_bal)
             return rec
 
+    def _format_today_ledger(self, ds: str | None = None) -> str:
+        td = ds or today_str()
+        data = self._load()
+        rows = [r for r in (data.get("ledger") or []) if str(r.get("date") or "") == td]
+        if not rows:
+            return "（今日尚无记账记录）"
+        out = []
+        for r in rows:
+            d = float(r.get("delta") or 0.0)
+            sign = "+" if d >= 0 else "-"
+            out.append(f"- [{r.get('time', '')}] {sign}¥{abs(d):.2f} ({r.get('category', '')}) {r.get('title', '')}")
+        return "\n".join(out)
+
     async def settle_world_event(
         self,
         *,
@@ -268,14 +281,23 @@ class WalletStore:
         event_time: str = "",
         llm: Any = None,
     ) -> dict[str, Any] | None:
-        """Checks every world event (+ her reaction) for any real personal spending/shopping/income and settles it."""
+        """Checks a world event or life-state update (+ reaction) for real personal spending/income with same-day dedup."""
         txt = (event_summary or "").strip()
         thought = (inner_thought or "").strip()
         if not txt or llm is None or self.prompts is None:
             return None
 
         combined = txt[:460] + (f"\n【主角当时的决定/反应】\n{thought[:220]}" if thought else "")
-        prompt = self.prompts.render("wallet.extract_tx_prompt", event_summary=combined)
+        if not _FINANCE_CUES_RE.search(combined):
+            return None
+
+        td = event_date or today_str()
+        today_ledger = self._format_today_ledger(td)
+        prompt = self.prompts.render(
+            "wallet.extract_tx_prompt",
+            event_summary=combined,
+            today_ledger=today_ledger,
+        )
         if not prompt:
             return None
         try:
@@ -315,13 +337,33 @@ class WalletStore:
                 title=title,
                 category=category,
                 account=account,
-                date_str=event_date or today_str(),
+                date_str=td,
                 time_str=event_time or now_dt().strftime("%H:%M"),
             )
             return rec or None
         except Exception as e:
-            logger.debug("[Wallet] settle_world_event skipped: %r", e)
+            logger.warning("[Wallet] settle_world_event failed: %r", e)
             return None
+
+    async def settle_life_update(self, *, current: str = "", done_append: str = "", env: dict[str, Any] | None = None) -> None:
+        """Async hook invoked after idle update_now so daily meals, coffee, takeout, and commute auto-settle without duplicates."""
+        parts = []
+        if current:
+            parts.append(f"此刻：{current}")
+        if done_append:
+            parts.append(f"刚完成：{done_append}")
+        summary = "｜".join(parts).strip()
+        if not summary or not _FINANCE_CUES_RE.search(summary):
+            return
+        llm = (env or {}).get("llm")
+        if llm is None:
+            return
+        await self.settle_world_event(
+            event_summary=summary,
+            event_date=today_str(),
+            event_time=now_dt().strftime("%H:%M"),
+            llm=llm,
+        )
 
 
 class WalletContext:

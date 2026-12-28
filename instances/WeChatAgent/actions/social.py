@@ -69,7 +69,10 @@ class ReachOutAction:
             "target": {"type": "string", "description": "好友昵称、wxid 或群聊 ID"},
             "text": {"type": "string", "description": "要发的一句自然短话（如果 as_voice=true，写成 10~35 字平实自然的微信口语，不要台词腔）"},
             "as_voice": {"type": "boolean", "description": "是否发成微信语音条（私聊熟人主动找人聊天、懒得打字或带语气逗人时很适合设 true，默认 false）"},
-            "photo_scene": {"type": "string", "description": "可选：附带现场拍一张照片的画面描述（留空则不发图）"},
+            "photo_scene": {
+                "type": "string",
+                "description": "可选：附带现场拍一张照片的简洁英文画面描述（你本人出镜必须以 `xiaoxiao_girl, a 26-year-old Chinese woman, ` 开头，优先胸上/半身/3/4侧颜自然抓拍、少拍极端正脸怼脸大头照，且只写单一自然对称表情；纯景/美食/单拍猫不写 `xiaoxiao_girl`；留空则不发图）",
+            },
             "meme_keyword": {"type": "string", "description": "可选：附带发一张搞笑/可爱表情包的关键词（如 猫猫摸鱼 / 趴桌犯困 / 捂脸笑，留空则不发表情包）"},
         },
         "required": ["target", "text"],
